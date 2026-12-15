@@ -1,5 +1,5 @@
 // Service worker do Inglês Intensivo 2000 — cache para funcionar offline
-const CACHE = "ingles2000-v1";
+const CACHE = "ingles2000-v2";
 const SHELL = [
   "./",
   "./index.html",
@@ -27,9 +27,34 @@ self.addEventListener("activate", (e) => {
   })());
 });
 
+function isPageRequest(req) {
+  return req.mode === "navigate" || (req.destination === "document");
+}
+
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
+
+  // PÁGINA (index.html): network-first — sempre pega a versão mais nova quando
+  // há internet; usa o cache só quando está offline. É isso que faz o app se
+  // atualizar sozinho assim que a nova versão chega ao servidor.
+  if (isPageRequest(req)) {
+    e.respondWith((async () => {
+      try {
+        const res = await fetch(req);
+        const c = await caches.open(CACHE);
+        c.put("./index.html", res.clone()).catch(() => {});
+        return res;
+      } catch (err) {
+        const cached = (await caches.match(req)) || (await caches.match("./index.html"));
+        if (cached) return cached;
+        throw err;
+      }
+    })());
+    return;
+  }
+
+  // DEMAIS RECURSOS (ícones, React do CDN, manifest): cache-first (rápido + offline)
   e.respondWith((async () => {
     const cached = await caches.match(req);
     if (cached) return cached;
@@ -41,11 +66,6 @@ self.addEventListener("fetch", (e) => {
       }
       return res;
     } catch (err) {
-      // offline: para navegações, devolve o app
-      if (req.mode === "navigate") {
-        const fallback = await caches.match("./index.html");
-        if (fallback) return fallback;
-      }
       throw err;
     }
   })());
