@@ -1,7 +1,7 @@
 {
-  "name": "Inglês Intensivo 2000",
-  "short_name": "Inglês 2000",
-  "description": "Vocabulário de inglês com flashcards, quiz, gírias, palavras para fixação e revisão espaçada.",
+  "name": "Projeto Línguas do Saulo",
+  "short_name": "Línguas",
+  "description": "Estudo de inglês, espanhol, francês e italiano: vocabulário, flashcards, quiz e revisão.",
   "lang": "pt-BR",
   "start_url": ".",
   "scope": ".",

@@ -1,19 +1,19 @@
-// Service worker do Inglês Intensivo 2000 — cache para funcionar offline
-const CACHE = "ingles2000-v2";
+// Service worker do Projeto Línguas do Saulo — cache para funcionar offline
+const CACHE = "linguas-v3";
 const SHELL = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-512.png",
-  "https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js",
-  "https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"
+  "https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"
 ];
 
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
-    // adiciona um a um para não falhar tudo se um recurso externo falhar
     await Promise.all(SHELL.map((u) => c.add(u).catch(() => null)));
     self.skipWaiting();
   })());
@@ -35,9 +35,7 @@ self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
 
-  // PÁGINA (index.html): network-first — sempre pega a versão mais nova quando
-  // há internet; usa o cache só quando está offline. É isso que faz o app se
-  // atualizar sozinho assim que a nova versão chega ao servidor.
+  // PÁGINA: network-first — pega a versão mais nova quando há internet; cache só offline.
   if (isPageRequest(req)) {
     e.respondWith((async () => {
       try {
@@ -54,7 +52,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // DEMAIS RECURSOS (ícones, React do CDN, manifest): cache-first (rápido + offline)
+  // DEMAIS RECURSOS: cache-first (rápido + offline)
   e.respondWith((async () => {
     const cached = await caches.match(req);
     if (cached) return cached;
