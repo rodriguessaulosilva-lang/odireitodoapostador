@@ -913,6 +913,39 @@ function App() {
   const [listenReveal, setListenReveal] = useState(0);
   const [listenAns, setListenAns] = useState(null);
   const [listenScore, setListenScore] = useState({ok:0,total:0});
+  const [availableVoices, setAvailableVoices] = useState(function(){
+    try { return (typeof window!=="undefined" && window.speechSynthesis) ? window.speechSynthesis.getVoices() : []; } catch(e){ return []; }
+  });
+  const [showVoiceModal, setShowVoiceModal] = useState(false);
+  const [voicePrefs, setVoicePrefs] = useState(function(){
+    try { return JSON.parse(localStorage.getItem("linguas_voice_prefs_v1")||"{}")||{}; } catch(e){ return {}; }
+  });
+  useEffect(function(){
+    if(typeof window==="undefined"||!window.speechSynthesis) return;
+    var loadV = function(){
+      try {
+        var list = window.speechSynthesis.getVoices() || [];
+        if(list.length) setAvailableVoices(list.slice());
+      } catch(e){}
+    };
+    loadV();
+    window.speechSynthesis.onvoiceschanged = loadV;
+    var t1 = setTimeout(loadV, 500);
+    var t2 = setTimeout(loadV, 1500);
+    return function(){ clearTimeout(t1); clearTimeout(t2); };
+  }, []);
+  var updateVoicePref = function(lg, patch){
+    setVoicePrefs(function(prev){
+      var next = Object.assign({}, prev);
+      next[lg] = Object.assign({}, prev[lg]||{}, patch);
+      try { localStorage.setItem("linguas_voice_prefs_v1", JSON.stringify(next)); } catch(e){}
+      return next;
+    });
+  };
+  var resetVoicePrefs = function(){
+    setVoicePrefs({});
+    try { localStorage.removeItem("linguas_voice_prefs_v1"); } catch(e){}
+  };
   const [trailWeek, setTrailWeek] = useState(1);
   const [trailChecks, setTrailChecks] = useState(function(){
     try{return JSON.parse(localStorage.getItem("linguas_"+lang+"_trail_"+profile))||{};}catch(e){return {};}
@@ -1140,38 +1173,70 @@ function App() {
     setCustomWords(all);
     if(profile) try{localStorage.setItem("linguas_"+lang+"_custom_"+profile,JSON.stringify(cw));}catch(e){}
   };
-  // === Text-to-Speech ===
+  // === Text-to-Speech (Voz distinta por idioma) ===
   var TTS_LANGS = {en:"en-US",it:"it-IT",fr:"fr-FR",es:"es-ES"};
-  var speak = function(text, wordId) {
-    if(!window.speechSynthesis) return;
+  var VOICE_DEFAULTS = {
+    en: { locale: "en-US", rate: 0.88, pitch: 0.96, sample: "Hello! This is my English voice for daily practice.", prefer: ["google us english","andrew","guy","aria","jenny","samantha","daniel","natural","neural","online","enhanced","premium"] },
+    it: { locale: "it-IT", rate: 0.86, pitch: 1.06, sample: "Ciao! Questa è la mia voce in italiano per studiare ogni giorno.", prefer: ["google italiano","elsa","diego","isabella","alice","federica","luca","cosimo","natural","neural","online","enhanced","premium"] },
+    fr: { locale: "fr-FR", rate: 0.85, pitch: 1.02, sample: "Bonjour ! Voici ma voix en français pour pratiquer chaque jour.", prefer: ["google français","denise","henri","eloise","amelie","thomas","audrey","julie","paul","natural","neural","online","enhanced","premium"] },
+    es: { locale: "es-ES", rate: 0.88, pitch: 0.92, sample: "¡Hola! Esta es mi voz en español para practicar todos los días.", prefer: ["google español","alvaro","elvira","dalia","jorge","monica","paulina","helena","pablo","natural","neural","online","enhanced","premium"] }
+  };
+  var getVoicesForLang = function(targetLang, allV){
+    var list = allV && allV.length ? allV : ((typeof window!=="undefined" && window.speechSynthesis) ? window.speechSynthesis.getVoices() : []);
+    var prefix = (TTS_LANGS[targetLang]||"en-US").split("-")[0].toLowerCase();
+    return list.filter(function(v){
+      var vl = String(v.lang||"").replace("_","-").toLowerCase();
+      return vl === prefix || vl.indexOf(prefix + "-") === 0;
+    });
+  };
+  var pickVoiceForLang = function(targetLang, allV){
+    var list = allV && allV.length ? allV : ((typeof window!=="undefined" && window.speechSynthesis) ? window.speechSynthesis.getVoices() : []);
+    if(!list.length) return null;
+    var pref = voicePrefs[targetLang]||{};
+    if(pref.voiceURI){
+      var exact = list.find(function(v){ return v.voiceURI === pref.voiceURI || v.name === pref.voiceURI; });
+      if(exact) return exact;
+    }
+    var candidates = getVoicesForLang(targetLang, list);
+    if(!candidates.length) return null;
+    var cfg = VOICE_DEFAULTS[targetLang] || VOICE_DEFAULTS.en;
+    var scored = candidates.map(function(v){
+      var nm = String(v.name||"").toLowerCase();
+      var vl = String(v.lang||"").replace("_","-").toLowerCase();
+      var score = 0;
+      if(vl === cfg.locale.toLowerCase()) score += 20;
+      if(nm.indexOf("natural")>=0 || nm.indexOf("neural")>=0) score += 60;
+      if(nm.indexOf("online")>=0 || nm.indexOf("enhanced")>=0 || nm.indexOf("premium")>=0) score += 35;
+      if(nm.indexOf("google")>=0) score += 45;
+      for(var i=0;i<cfg.prefer.length;i++){
+        if(nm.indexOf(cfg.prefer[i])>=0){ score += (30 - Math.min(i, 20)); break; }
+      }
+      if(!v.localService) score += 10;
+      return { v: v, score: score };
+    });
+    scored.sort(function(a,b){ return b.score - a.score; });
+    return scored[0].v;
+  };
+  var speakInLang = function(text, wordId, targetLang, isSlow) {
+    if(!window.speechSynthesis || !text) return;
+    var lg = targetLang || lang;
     window.speechSynthesis.cancel();
-    var u = new SpeechSynthesisUtterance(text);
-    u.lang = TTS_LANGS[lang]||"en-US";
-    u.rate = 0.85;
-    u.pitch = 1;
-    var voices = window.speechSynthesis.getVoices();
-    var match = voices.find(function(v){return v.lang.startsWith(TTS_LANGS[lang].split("-")[0]);});
-    if(match) u.voice = match;
+    var u = new SpeechSynthesisUtterance(String(text));
+    var cfg = VOICE_DEFAULTS[lg] || VOICE_DEFAULTS.en;
+    var pref = voicePrefs[lg] || {};
+    var chosen = pickVoiceForLang(lg, availableVoices);
+    u.lang = (chosen && chosen.lang) ? chosen.lang : (TTS_LANGS[lg]||"en-US");
+    if(chosen) u.voice = chosen;
+    var baseRate = typeof pref.rate === "number" ? pref.rate : cfg.rate;
+    u.rate = isSlow ? Math.max(0.5, Math.min(0.65, baseRate * 0.65)) : baseRate;
+    u.pitch = typeof pref.pitch === "number" ? pref.pitch : cfg.pitch;
     setTtsPlaying(wordId);
     u.onend = function(){ setTtsPlaying(null); };
     u.onerror = function(){ setTtsPlaying(null); };
     window.speechSynthesis.speak(u);
   };
-  var speakSlow = function(text, wordId) {
-    if(!window.speechSynthesis) return;
-    window.speechSynthesis.cancel();
-    var u = new SpeechSynthesisUtterance(text);
-    u.lang = TTS_LANGS[lang]||"en-US";
-    u.rate = 0.55;
-    u.pitch = 1;
-    var voices = window.speechSynthesis.getVoices();
-    var match = voices.find(function(v){return v.lang.startsWith(TTS_LANGS[lang].split("-")[0]);});
-    if(match) u.voice = match;
-    setTtsPlaying(wordId);
-    u.onend = function(){ setTtsPlaying(null); };
-    u.onerror = function(){ setTtsPlaying(null); };
-    window.speechSynthesis.speak(u);
-  };
+  var speak = function(text, wordId) { speakInLang(text, wordId, lang, false); };
+  var speakSlow = function(text, wordId) { speakInLang(text, wordId, lang, true); };
 
   // === Study Session (Daily Goal) ===
   var todayStudied = function() {
@@ -1802,10 +1867,11 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v34")),
+            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v35")),
             h("div",{style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
+            h("button",{onClick:function(){setShowVoiceModal(true)},title:"Configurar voz de cada idioma",style:{padding:"5px 10px",borderRadius:8,background:T.card,border:"1px solid "+T.border,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F399}\uFE0F Vozes"),
             h("button",{onClick:function(){setTheme(theme==="dark"?"light":"dark")},style:{padding:"5px 10px",borderRadius:8,background:T.card,border:"1px solid "+T.border,color:T.textSec,cursor:"pointer",fontSize:11}},theme==="dark"?"\u2600\uFE0F":"\u{1F319}"),
             h("button",{onClick:logout,style:{padding:"5px 10px",borderRadius:8,background:T.danger,border:"none",color:T.dangerTx,cursor:"pointer",fontSize:10}},"Sair")
           )
@@ -2911,6 +2977,64 @@ function App() {
         );
       })(),
 
+      showVoiceModal&&h("div",{onClick:function(){setShowVoiceModal(false)},style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.65)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:100,padding:14}},
+        h("div",{onClick:function(e){e.stopPropagation()},style:{background:T.card,border:"1px solid "+T.border,borderRadius:16,padding:20,maxWidth:560,width:"100%",maxHeight:"88vh",overflowY:"auto",color:T.text}},
+          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}},
+            h("div",{style:{fontSize:17,fontWeight:800,color:T.accentLt}},"\u{1F399}\uFE0F Vozes por Idioma"),
+            h("button",{onClick:function(){setShowVoiceModal(false)},style:{padding:"4px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:12}},"\u2715")
+          ),
+          h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},"Cada idioma usa sua pr\u00F3pria voz nativa, velocidade e tom. Clique em \u{1F50A} Testar para ouvir."),
+          ["en","it","fr","es"].map(function(lg){
+            var meta = LANG_META[lg];
+            var def = VOICE_DEFAULTS[lg];
+            var pref = voicePrefs[lg]||{};
+            var langVoices = getVoicesForLang(lg, availableVoices);
+            var activeVoice = pickVoiceForLang(lg, availableVoices);
+            var curRate = typeof pref.rate === "number" ? pref.rate : def.rate;
+            var curPitch = typeof pref.pitch === "number" ? pref.pitch : def.pitch;
+            return h("div",{key:lg,style:{background:T.bg,border:"1px solid "+(lg===lang?T.accent:T.border),borderRadius:12,padding:12,marginBottom:10}},
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,gap:8}},
+                h("div",{style:{fontWeight:700,fontSize:14,color:T.text}},meta.flag+" "+meta.name+" ",h("span",{style:{fontSize:10,fontWeight:400,color:T.textMuted}},"("+langVoices.length+" voz"+(langVoices.length===1?"":"es")+" nativa"+(langVoices.length===1?"":"s")+")")),
+                h("button",{onClick:function(){speakInLang(def.sample,"test_"+lg,lg,false)},style:{padding:"5px 12px",borderRadius:8,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F50A} Testar")
+              ),
+              h("select",{value:pref.voiceURI||"",onChange:function(e){updateVoicePref(lg,{voiceURI:e.target.value});},style:{width:"100%",padding:"7px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:12,marginBottom:8}},
+                h("option",{value:""},"\u2728 Autom\u00E1tica ("+(activeVoice?activeVoice.name:"padr\u00E3o do navegador")+")"),
+                langVoices.length>0 && h("optgroup",{label:"Vozes nativas de "+meta.name},
+                  langVoices.map(function(v,idx){
+                    return h("option",{key:v.voiceURI+"_"+idx,value:v.voiceURI},v.name+" ("+v.lang+")");
+                  })
+                ),
+                availableVoices.length>0 && h("optgroup",{label:"Todas as vozes do aparelho"},
+                  availableVoices.map(function(v,idx){
+                    return h("option",{key:"all_"+v.voiceURI+"_"+idx,value:v.voiceURI},v.name+" ("+v.lang+")");
+                  })
+                )
+              ),
+              h("div",{style:{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center",fontSize:11,color:T.textSec}},
+                h("div",{style:{display:"flex",alignItems:"center",gap:4}},
+                  h("span",null,"Velocidade:"),
+                  [0.7,0.85,1.0,1.15].map(function(r){
+                    var on = Math.abs(curRate-r)<0.04;
+                    return h("button",{key:r,onClick:function(){updateVoicePref(lg,{rate:r});},style:{padding:"2px 7px",borderRadius:6,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.card,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:on?700:400}},r+"x");
+                  })
+                ),
+                h("div",{style:{display:"flex",alignItems:"center",gap:4}},
+                  h("span",null,"Tom:"),
+                  [[0.85,"Grave"],[1.0,"Normal"],[1.15,"Agudo"]].map(function(pt){
+                    var on = Math.abs(curPitch-pt[0])<0.07;
+                    return h("button",{key:pt[0],onClick:function(){updateVoicePref(lg,{pitch:pt[0]});},style:{padding:"2px 7px",borderRadius:6,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.card,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:on?700:400}},pt[1]);
+                  })
+                )
+              ),
+              langVoices.length===0 && h("div",{style:{fontSize:10,color:"#F59E0B",marginTop:6}},"\u26A0\uFE0F Nenhuma voz nativa de "+meta.name+" encontrada neste aparelho. No Chrome/Edge ou Android, instale o pacote de voz de "+meta.name+" nas configura\u00E7\u00F5es de idioma do sistema para sotaque 100% nativo.")
+            );
+          }),
+          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:12}},
+            h("button",{onClick:resetVoicePrefs,style:{padding:"7px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:11}},"Restaurar padr\u00E3o"),
+            h("button",{onClick:function(){setShowVoiceModal(false)},style:{padding:"8px 18px",borderRadius:8,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:12,fontWeight:700}},"Concluir")
+          )
+        )
+      ),
     noteModal&&h(NoteModal,{
       word:noteModal,
       note:notes[noteModal[0]]||"",
