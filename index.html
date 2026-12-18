@@ -45,6 +45,25 @@ td,th{vertical-align:top}
   .header-sub{display:none!important}
 }
 @media(max-width:768px){table{font-size:11px!important}td,th{padding:4px 3px!important}col{width:auto!important}}
+/* v43: Flashcards Interativos (3D Flip, Swipe, Match, Speed) */
+.fc-scene{perspective:1200px;width:100%;position:relative}
+.fc-card-3d{display:grid;width:100%;min-height:255px;transform-style:preserve-3d;transition:transform .48s cubic-bezier(.22,.9,.32,1);cursor:pointer;user-select:none;touch-action:pan-y;position:relative}
+.fc-card-3d.is-flipped{transform:rotateY(180deg)}
+.fc-face{grid-area:1/1;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:18px;padding:26px 20px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;box-shadow:0 8px 26px rgba(0,0,0,0.18)}
+.fc-face-back{transform:rotateY(180deg)}
+.fc-swipe-stamp{position:absolute;top:14px;padding:5px 12px;border-radius:8px;font-weight:800;font-size:12px;letter-spacing:.5px;pointer-events:none;z-index:5;transition:opacity .12s}
+.fc-match-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.fc-tile{min-height:74px;padding:10px 8px;border-radius:12px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;cursor:pointer;font-weight:700;font-size:13px;line-height:1.25;transition:transform .16s,background .16s,border-color .16s,opacity .28s;user-select:none;word-break:break-word}
+.fc-tile:active{transform:scale(.96)}
+.fc-tile-matched{opacity:0;transform:scale(.82);pointer-events:none}
+@keyframes fcShake{0%,100%{transform:translateX(0)}20%{transform:translateX(-6px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(4px)}}
+.fc-tile-wrong{animation:fcShake .36s ease;border-color:#EF4444!important;background:rgba(239,68,68,0.22)!important}
+.fc-mode-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px;margin-bottom:14px}
+@media(max-width:640px){
+  .fc-mode-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+  .fc-match-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+  .fc-tile{min-height:66px;font-size:12px;padding:8px 6px}
+}
 </style>
 </head>
 <body>
@@ -1047,6 +1066,41 @@ function App() {
   const [readerSaved, setReaderSaved] = useState(function(){
     try { return JSON.parse(localStorage.getItem("linguas_reader_saved_v1")||"[]")||[]; } catch(e){ return []; }
   });
+
+  // v43: Estúdio Interativo de Flashcards (5 modelos)
+  const [fcStyle, setFcStyle] = useState("flip"); // flip | match | speed | write | learn
+  const [fcDirection, setFcDirection] = useState("lang2pt"); // lang2pt | pt2lang | audio
+  const [fcDeckSize, setFcDeckSize] = useState(20);
+  const [fcAutoAudio, setFcAutoAudio] = useState(true);
+  const [fcSwipe, setFcSwipe] = useState({dx:0, active:false});
+  const [fcMatchTiles, setFcMatchTiles] = useState([]);
+  const [fcMatchSel, setFcMatchSel] = useState(null);
+  const [fcMatchWrong, setFcMatchWrong] = useState([]);
+  const [fcMatchElapsed, setFcMatchElapsed] = useState(0);
+  const [fcMatchRound, setFcMatchRound] = useState(0);
+  const [fcMatchRoundDone, setFcMatchRoundDone] = useState(false);
+  const [fcMatchErrors, setFcMatchErrors] = useState(0);
+  const [fcMatchBest, setFcMatchBest] = useState(function(){
+    try { return JSON.parse(localStorage.getItem("linguas_match_best_v1")||"{}")||{}; } catch(e){ return {}; }
+  });
+  const [fcSpeedOpts, setFcSpeedOpts] = useState([]);
+  const [fcSpeedLives, setFcSpeedLives] = useState(3);
+  const [fcSpeedCombo, setFcSpeedCombo] = useState(0);
+  const [fcSpeedMaxCombo, setFcSpeedMaxCombo] = useState(0);
+  const [fcSpeedTime, setFcSpeedTime] = useState(60); // décimos de segundo (6.0s)
+  const [fcSpeedAns, setFcSpeedAns] = useState(null);
+  const [fcWriteInput, setFcWriteInput] = useState("");
+  const [fcWriteHint, setFcWriteHint] = useState(0);
+  const [fcWriteAns, setFcWriteAns] = useState(null);
+  const [fcLearnStep, setFcLearnStep] = useState("choice"); // choice | audio | write
+  const [fcRetryMap, setFcRetryMap] = useState({});
+  const [fcRequeuedCount, setFcRequeuedCount] = useState(0);
+  var _fcDragRef = useRef({down:false, startX:0, startY:0, moved:false});
+  var _fcMatchTimerRef = useRef(null);
+  var _fcSpeedTimerRef = useRef(null);
+  var _fcAutoNextRef = useRef(null);
+  var _fcSourceRef = useRef({source:"all", customDeck:null});
+  var _fcWriteInputRef = useRef(null);
   const [isOffline, setIsOffline] = useState(function(){
     return (typeof navigator !== "undefined" && navigator.onLine === false);
   });
@@ -3273,8 +3327,135 @@ function App() {
     generateQuestion(quizMode, _quizCustomPoolRef.current || getQuizPool(quizSource), quizHistory, quizDifficulty);
   };
 
-  // === Flashcard Logic ===
-  var startFlashcards = function(source, customDeck) {
+  // === Flashcard Logic (v43 Multi-Model Studio) ===
+  var FC_MODES = [
+    {id:"flip",  icon:"\u{1F0CF}", name:"3D & Swipe",  tag:"Anki",    desc:"Vire em 3D, arraste p/ lado e veja o pr\u00F3ximo prazo", color:"#6366F1"},
+    {id:"match", icon:"\u{1F9E9}", name:"Combinar",    tag:"Quizlet", desc:"Ligue pares contra o rel\u00F3gio e bata seu recorde",     color:"#0EA5E9"},
+    {id:"speed", icon:"\u26A1",    name:"Rel\u00E2mpago", tag:"Memrise", desc:"3 vidas, combo \u{1F525} e 6s por carta",                color:"#F59E0B"},
+    {id:"write", icon:"\u2328\uFE0F", name:"Digitar",  tag:"Write",   desc:"Escreva a palavra com dicas + refor\u00E7o de erros",    color:"#10B981"},
+    {id:"learn", icon:"\u{1F500}", name:"Aprender",    tag:"Learn",   desc:"Mistura \u00E1udio, op\u00E7\u00F5es e escrita at\u00E9 dominar", color:"#EC4899"}
+  ];
+
+  var clearFlashTimers = function() {
+    if(_fcMatchTimerRef.current){ clearInterval(_fcMatchTimerRef.current); _fcMatchTimerRef.current = null; }
+    if(_fcSpeedTimerRef.current){ clearInterval(_fcSpeedTimerRef.current); _fcSpeedTimerRef.current = null; }
+    if(_fcAutoNextRef.current){ clearTimeout(_fcAutoNextRef.current); _fcAutoNextRef.current = null; }
+  };
+
+  var previewSrsInterval = function(id, quality) {
+    var d = getSrs(id);
+    var ease = d.ease || 2.5;
+    var reps = d.reps || 0;
+    var days = 1;
+    if(quality === 1) { days = 1; }
+    else if(quality === 3) {
+      var nr = reps + 1;
+      if(nr === 1) days = 3;
+      else if(nr === 2) days = 7;
+      else if(nr === 3) days = 14;
+      else days = Math.min(180, Math.round(Math.max(d.interval || 14, 14) * ease));
+    } else {
+      var nr2 = reps + 1;
+      if(nr2 === 1) days = 7;
+      else if(nr2 === 2) days = 21;
+      else days = Math.min(365, Math.round(Math.max(d.interval || 21, 21) * (ease + 0.25)));
+    }
+    if(days === 1) return "1 dia";
+    if(days >= 30) {
+      var m = Math.round(days / 30 * 10) / 10;
+      return m === 1 ? "1 m\u00EAs" : (m + " meses");
+    }
+    return days + " dias";
+  };
+
+  var buildFcChoiceOpts = function(curCard, deckPool) {
+    if(!curCard) return [];
+    var pool = (deckPool && deckPool.length >= 4 ? deckPool : W).filter(function(w){ return w[0] !== curCard[0]; });
+    var sameCat = pool.filter(function(w){ return w[5] === curCard[5]; });
+    var distractors = [];
+    var used = {}; used[curCard[0]] = true;
+    var pushFrom = function(arr) {
+      var sh = arr.slice().sort(function(){ return Math.random() - 0.5; });
+      for(var i=0; i<sh.length && distractors.length < 3; i++){
+        if(!used[sh[i][0]] && sh[i][2] !== curCard[2] && sh[i][1] !== curCard[1]){
+          used[sh[i][0]] = true;
+          distractors.push(sh[i]);
+        }
+      }
+    };
+    pushFrom(sameCat);
+    if(distractors.length < 3) pushFrom(pool);
+    if(distractors.length < 3) pushFrom(W);
+    return [curCard].concat(distractors.slice(0,3)).sort(function(){ return Math.random() - 0.5; });
+  };
+
+  var buildFcMatchRound = function(deck, roundIdx) {
+    var chunk = deck.slice(roundIdx * 6, roundIdx * 6 + 6);
+    var tiles = [];
+    chunk.forEach(function(w, idx){
+      tiles.push({uid:"w_"+w[0]+"_"+roundIdx+"_"+idx, wid:w[0], side:"w", text:w[1], wordObj:w, matched:false});
+      tiles.push({uid:"pt_"+w[0]+"_"+roundIdx+"_"+idx, wid:w[0], side:"pt", text:w[2], wordObj:w, matched:false});
+    });
+    tiles.sort(function(){ return Math.random() - 0.5; });
+    setFcMatchTiles(tiles);
+    setFcMatchSel(null);
+    setFcMatchWrong([]);
+    setFcMatchRound(roundIdx);
+    setFcMatchRoundDone(false);
+    setFcMatchElapsed(0);
+    clearFlashTimers();
+    _fcMatchTimerRef.current = setInterval(function(){
+      setFcMatchElapsed(function(prev){ return prev + 1; });
+    }, 100);
+  };
+
+  var pickLearnStep = function(card, idx, retryCount) {
+    if(retryCount > 0) return "write";
+    var r = idx % 3;
+    if(r === 0) return "choice";
+    if(r === 1) return "audio";
+    return "write";
+  };
+
+  var checkFlashWriteMatch = function(typed, expectedRaw) {
+    var t = normToken(typed || "");
+    if(!t) return false;
+    var variants = [];
+    String(expectedRaw || "").split("/").forEach(function(part){
+      var clean = part.trim();
+      if(!clean) return;
+      variants.push(normToken(clean));
+      var noParen = clean.replace(/\([^)]*\)/g, "").trim();
+      if(noParen) variants.push(normToken(noParen));
+      if(lang === "en" && /^to\s+/i.test(clean)){
+        variants.push(normToken(clean.replace(/^to\s+/i, "")));
+      }
+    });
+    return variants.indexOf(t) >= 0;
+  };
+
+  var formatMaskedHint = function(expectedRaw, revealCount) {
+    var base = String(expectedRaw || "").split("/")[0].trim();
+    if(lang === "en" && /^to\s+/i.test(base)) base = base.replace(/^to\s+/i, "");
+    var shown = 0;
+    return base.split("").map(function(ch){
+      if(ch === " " || ch === "-" || ch === "'") return ch;
+      if(shown < revealCount) { shown++; return ch; }
+      return "_";
+    }).join(" ");
+  };
+
+  var fcModeMeta = function(styleId) {
+    for(var i=0; i<FC_MODES.length; i++){ if(FC_MODES[i].id === styleId) return FC_MODES[i]; }
+    return FC_MODES[0];
+  };
+
+  var startFlashcards = function(source, customDeck, styleOverride) {
+    clearFlashTimers();
+    var activeStyle = styleOverride || fcStyle || "flip";
+    if(styleOverride) setFcStyle(styleOverride);
+    _fcSourceRef.current = {source: source, customDeck: customDeck || null};
+
     var deck, label = "Todas";
     if(source === "missed" && Array.isArray(customDeck) && customDeck.length) { deck = customDeck.slice(); label = "\u{1F525} Mais Erradas"; }
     else if(source === "review") { deck = W.filter(function(w){return getStatus(w[0])==="review";}); label = "Para Revis\u00E3o"; }
@@ -3287,36 +3468,71 @@ function App() {
       label = (catObj(catId)||{}).label || catId;
     }
     else { deck = W.slice(); label = "Todas"; }
-    deck = deck.sort(function(){return Math.random()-0.5;}).slice(0, 30);
+
+    var lim = activeStyle === "match" ? Math.max(6, Math.min(24, fcDeckSize || 18)) : (fcDeckSize || 20);
+    deck = deck.sort(function(){return Math.random()-0.5;}).slice(0, lim);
+    if(!deck.length) return;
+
+    var mMeta = fcModeMeta(activeStyle);
     setFlashDeck(deck);
     setFlashIdx(0);
     setFlashFlipped(false);
-    setFlashSourceLabel(label);
+    setFlashSourceLabel(mMeta.icon + " " + mMeta.name + " \u00B7 " + label);
     setFlashStats({known:0,review:0,learning:0,missed:[]});
     setFlashSummary(null);
+    setFcSwipe({dx:0, active:false});
+    setFcMatchErrors(0);
+    setFcSpeedLives(3);
+    setFcSpeedCombo(0);
+    setFcSpeedMaxCombo(0);
+    setFcSpeedTime(60);
+    setFcSpeedAns(null);
+    setFcWriteInput("");
+    setFcWriteHint(0);
+    setFcWriteAns(null);
+    setFcRetryMap({});
+    setFcRequeuedCount(0);
+
+    if(activeStyle === "match") {
+      buildFcMatchRound(deck, 0);
+    } else if(activeStyle === "speed") {
+      setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck));
+    } else if(activeStyle === "learn") {
+      var st0 = pickLearnStep(deck[0], 0, 0);
+      setFcLearnStep(st0);
+      if(st0 !== "write") setFcSpeedOpts(buildFcChoiceOpts(deck[0], deck));
+    }
   };
-  var finishFlashSession = function(statsObj, labelOverride) {
+
+  var finishFlashSession = function(statsObj, labelOverride, extraInfo) {
+    clearFlashTimers();
     var st = statsObj || flashStats;
     var total = st.known + st.review + st.learning;
     if(total > 0) {
       var pct = Math.round(st.known / total * 100);
-      var summary = {
+      var summary = Object.assign({
         type: "flashcards",
         mode: labelOverride || flashSourceLabel || "Flashcards",
+        style: fcStyle,
         total: total,
         correct: st.known,
         review: st.review,
         learning: st.learning,
         pct: pct,
         missed: st.missed.slice(0, 30)
-      };
+      }, extraInfo || {});
       saveActivitySession(summary);
       setFlashSummary(summary);
     }
     setFlashDeck([]);
     setFlashIdx(0);
     setFlashFlipped(false);
+    setFcSwipe({dx:0, active:false});
+    setFcMatchTiles([]);
+    setFcSpeedAns(null);
+    setFcWriteAns(null);
   };
+
   var flashAnswer = function(quality) {
     var nextStats = {
       known: flashStats.known + (quality === 5 ? 1 : 0),
@@ -3328,16 +3544,19 @@ function App() {
       var curCard = flashDeck[flashIdx];
       var wid = curCard[0];
       updateSrs(wid, quality);
+      markStudiedToday();
       if(quality === 5) {
         if(getStatus(wid) !== "learned") setStatus(wid, "learned");
       } else if(quality === 3) {
         if(getStatus(wid) !== "review") setStatus(wid, "review");
         nextStats.missed.push({id:wid, w:curCard[1], pt:curCard[2], tag:"Revis\u00E3o"});
       } else {
+        if(getStatus(wid) !== "review") setStatus(wid, "review");
         nextStats.missed.push({id:wid, w:curCard[1], pt:curCard[2], tag:"Aprendendo"});
       }
     }
     setFlashStats(nextStats);
+    setFcSwipe({dx:0, active:false});
     if(flashIdx < flashDeck.length - 1) {
       setFlashIdx(flashIdx + 1);
       setFlashFlipped(false);
@@ -3345,6 +3564,249 @@ function App() {
       finishFlashSession(nextStats, flashSourceLabel);
     }
   };
+
+  // --- Match (Combinar Pares) click handler ---
+  var handleFcMatchClick = function(tile) {
+    if(tile.matched || fcMatchRoundDone || fcMatchWrong.length > 0) return;
+    if(fcMatchSel === tile.uid) { setFcMatchSel(null); return; }
+    if(!fcMatchSel) {
+      setFcMatchSel(tile.uid);
+      if(tile.side === "w") speak(tile.text, "fcm_"+tile.wid);
+      return;
+    }
+    var first = fcMatchTiles.find(function(t){ return t.uid === fcMatchSel; });
+    if(!first) { setFcMatchSel(tile.uid); return; }
+    if(first.side === tile.side) {
+      setFcMatchSel(tile.uid);
+      if(tile.side === "w") speak(tile.text, "fcm_"+tile.wid);
+      return;
+    }
+    var isPair = first.wid === tile.wid;
+    if(isPair) {
+      speak(tile.wordObj[1], "fcmok_"+tile.wid);
+      updateSrs(tile.wid, 5);
+      markStudiedToday();
+      var nextTiles = fcMatchTiles.map(function(t){
+        return (t.uid === first.uid || t.uid === tile.uid) ? Object.assign({}, t, {matched:true}) : t;
+      });
+      setFcMatchTiles(nextTiles);
+      setFcMatchSel(null);
+      var nextStats = Object.assign({}, flashStats, {known: flashStats.known + 1});
+      setFlashStats(nextStats);
+      var allCleared = nextTiles.every(function(t){ return t.matched; });
+      if(allCleared) {
+        clearFlashTimers();
+        setFcMatchRoundDone(true);
+        var secs = Math.round(fcMatchElapsed) / 10;
+        var prevBest = fcMatchBest[lang];
+        if(!prevBest || secs < prevBest) {
+          var nb = Object.assign({}, fcMatchBest); nb[lang] = secs;
+          setFcMatchBest(nb);
+          try { localStorage.setItem("linguas_match_best_v1", JSON.stringify(nb)); } catch(e){}
+        }
+      }
+    } else {
+      setFcMatchWrong([first.uid, tile.uid]);
+      setFcMatchSel(null);
+      setFcMatchErrors(function(e){ return e + 1; });
+      var targetW = first.wordObj;
+      updateSrs(targetW[0], 1);
+      if(getStatus(targetW[0]) !== "review") setStatus(targetW[0], "review");
+      setFlashStats(function(prev){
+        var exists = prev.missed.some(function(m){ return m.id === targetW[0]; });
+        return {
+          known: prev.known,
+          review: prev.review + 1,
+          learning: prev.learning,
+          missed: exists ? prev.missed : prev.missed.concat([{id:targetW[0], w:targetW[1], pt:targetW[2], tag:"Erro no Par"}])
+        };
+      });
+      _fcAutoNextRef.current = setTimeout(function(){ setFcMatchWrong([]); }, 420);
+    }
+  };
+
+  // --- Speed Review (Relâmpago) answer handler ---
+  var answerFcSpeed = function(selectedId) {
+    if(fcSpeedAns !== null || !flashDeck[flashIdx]) return;
+    if(_fcSpeedTimerRef.current){ clearInterval(_fcSpeedTimerRef.current); _fcSpeedTimerRef.current = null; }
+    var curCard = flashDeck[flashIdx];
+    var isTimeout = selectedId === "__timeout__";
+    var isCorrect = !isTimeout && selectedId === curCard[0];
+    setFcSpeedAns({selectedId:selectedId, correct:isCorrect, timeout:isTimeout});
+    updateSrs(curCard[0], isCorrect ? 5 : 1);
+    markStudiedToday();
+    var nextCombo = isCorrect ? (fcSpeedCombo + 1) : 0;
+    var nextMaxCombo = Math.max(fcSpeedMaxCombo, nextCombo);
+    var nextLives = isCorrect ? fcSpeedLives : Math.max(0, fcSpeedLives - 1);
+    setFcSpeedCombo(nextCombo);
+    setFcSpeedMaxCombo(nextMaxCombo);
+    setFcSpeedLives(nextLives);
+    var nextStats = {
+      known: flashStats.known + (isCorrect ? 1 : 0),
+      review: flashStats.review + (isCorrect ? 0 : 1),
+      learning: flashStats.learning,
+      missed: isCorrect ? flashStats.missed : flashStats.missed.concat([{id:curCard[0], w:curCard[1], pt:curCard[2], tag:isTimeout?"Tempo":"Rel\u00E2mpago"}])
+    };
+    if(!isCorrect && getStatus(curCard[0]) !== "review") setStatus(curCard[0], "review");
+    setFlashStats(nextStats);
+    var delay = isCorrect ? 380 : 900;
+    _fcAutoNextRef.current = setTimeout(function(){
+      _fcAutoNextRef.current = null;
+      if(nextLives <= 0 || flashIdx >= flashDeck.length - 1) {
+        finishFlashSession(nextStats, flashSourceLabel, {maxCombo: nextMaxCombo, livesLeft: nextLives});
+      } else {
+        var ni = flashIdx + 1;
+        setFlashIdx(ni);
+        setFcSpeedAns(null);
+        setFcSpeedTime(60);
+        setFcSpeedOpts(buildFcChoiceOpts(flashDeck[ni], flashDeck));
+      }
+    }, delay);
+  };
+
+  // --- Write / Learn advance helper (com Loop de Domínio) ---
+  var advanceFcWriteOrLearn = function(isCorrect, curCard, nextStats) {
+    var nextDeck = flashDeck.slice();
+    var nextRetry = Object.assign({}, fcRetryMap);
+    var requeuedNow = false;
+    if(!isCorrect && curCard) {
+      var prevCount = nextRetry[curCard[0]] || 0;
+      if(prevCount < 2 && nextDeck.length < 55) {
+        nextRetry[curCard[0]] = prevCount + 1;
+        nextDeck.push(curCard);
+        requeuedNow = true;
+        setFcRetryMap(nextRetry);
+        setFlashDeck(nextDeck);
+        setFcRequeuedCount(function(c){ return c + 1; });
+      }
+    }
+    var delay = isCorrect ? 480 : 1350;
+    _fcAutoNextRef.current = setTimeout(function(){
+      _fcAutoNextRef.current = null;
+      if(flashIdx < nextDeck.length - 1) {
+        var ni = flashIdx + 1;
+        var nextCard = nextDeck[ni];
+        setFlashIdx(ni);
+        setFcWriteInput("");
+        setFcWriteHint(0);
+        setFcWriteAns(null);
+        setFcSpeedAns(null);
+        if(fcStyle === "learn") {
+          var st = pickLearnStep(nextCard, ni, nextRetry[nextCard[0]] || 0);
+          setFcLearnStep(st);
+          if(st !== "write") setFcSpeedOpts(buildFcChoiceOpts(nextCard, nextDeck));
+        }
+      } else {
+        finishFlashSession(nextStats, flashSourceLabel, {requeued: fcRequeuedCount + (requeuedNow ? 1 : 0)});
+      }
+    }, delay);
+  };
+
+  var submitFcWrite = function(skipAsWrong) {
+    if(fcWriteAns !== null || !flashDeck[flashIdx]) return;
+    var curCard = flashDeck[flashIdx];
+    var ok = !skipAsWrong && checkFlashWriteMatch(fcWriteInput, curCard[1]);
+    setFcWriteAns({correct:ok, typed:fcWriteInput.trim(), expected:curCard[1]});
+    speak(curCard[1], "fcw_"+curCard[0]);
+    updateSrs(curCard[0], ok ? 5 : 1);
+    markStudiedToday();
+    if(ok) {
+      if(getStatus(curCard[0]) !== "learned") setStatus(curCard[0], "learned");
+    } else {
+      if(getStatus(curCard[0]) !== "review") setStatus(curCard[0], "review");
+    }
+    var exists = flashStats.missed.some(function(m){ return m.id === curCard[0]; });
+    var nextStats = {
+      known: flashStats.known + (ok ? 1 : 0),
+      review: flashStats.review + (ok ? 0 : 1),
+      learning: flashStats.learning,
+      missed: (ok || exists) ? flashStats.missed : flashStats.missed.concat([{id:curCard[0], w:curCard[1], pt:curCard[2], tag:"Escrita"}])
+    };
+    setFlashStats(nextStats);
+    advanceFcWriteOrLearn(ok, curCard, nextStats);
+  };
+
+  var answerFcLearnChoice = function(selectedId) {
+    if(fcSpeedAns !== null || !flashDeck[flashIdx]) return;
+    var curCard = flashDeck[flashIdx];
+    var ok = selectedId === curCard[0];
+    setFcSpeedAns({selectedId:selectedId, correct:ok, timeout:false});
+    if(ok) speak(curCard[1], "fclok_"+curCard[0]);
+    updateSrs(curCard[0], ok ? 4 : 1);
+    markStudiedToday();
+    if(!ok && getStatus(curCard[0]) !== "review") setStatus(curCard[0], "review");
+    var exists = flashStats.missed.some(function(m){ return m.id === curCard[0]; });
+    var nextStats = {
+      known: flashStats.known + (ok ? 1 : 0),
+      review: flashStats.review + (ok ? 0 : 1),
+      learning: flashStats.learning,
+      missed: (ok || exists) ? flashStats.missed : flashStats.missed.concat([{id:curCard[0], w:curCard[1], pt:curCard[2], tag:"Aprender"}])
+    };
+    setFlashStats(nextStats);
+    advanceFcWriteOrLearn(ok, curCard, nextStats);
+  };
+
+  // --- Effects de Timer (Speed), Auto-Áudio, Foco e Atalhos de Teclado ---
+  useEffect(function(){
+    if(tab !== "flashcards" || fcStyle !== "speed" || flashDeck.length === 0 || fcSpeedAns !== null) return;
+    if(_fcSpeedTimerRef.current) clearInterval(_fcSpeedTimerRef.current);
+    _fcSpeedTimerRef.current = setInterval(function(){
+      setFcSpeedTime(function(prev){
+        if(prev <= 1) return 0;
+        return prev - 1;
+      });
+    }, 100);
+    return function(){
+      if(_fcSpeedTimerRef.current){ clearInterval(_fcSpeedTimerRef.current); _fcSpeedTimerRef.current = null; }
+    };
+  }, [tab, fcStyle, flashDeck.length, flashIdx, fcSpeedAns]);
+
+  useEffect(function(){
+    if(tab === "flashcards" && fcStyle === "speed" && flashDeck.length > 0 && fcSpeedAns === null && fcSpeedTime === 0) {
+      answerFcSpeed("__timeout__");
+    }
+  }, [fcSpeedTime]);
+
+  useEffect(function(){
+    if(tab !== "flashcards" || flashDeck.length === 0 || !flashDeck[flashIdx]) return;
+    var cur = flashDeck[flashIdx];
+    var shouldSpeak =
+      (fcStyle === "flip" && (fcDirection === "audio" || (fcDirection === "lang2pt" && fcAutoAudio))) ||
+      (fcStyle === "speed" && fcAutoAudio) ||
+      (fcStyle === "learn" && fcLearnStep === "audio");
+    if(shouldSpeak) {
+      var tid = setTimeout(function(){ speak(cur[1], "fcauto_"+cur[0]); }, 160);
+      return function(){ clearTimeout(tid); };
+    }
+  }, [tab, fcStyle, fcDirection, fcAutoAudio, fcLearnStep, flashIdx, flashDeck.length]);
+
+  useEffect(function(){
+    if(tab === "flashcards" && flashDeck.length > 0 && (fcStyle === "write" || (fcStyle === "learn" && fcLearnStep === "write")) && fcWriteAns === null) {
+      setTimeout(function(){ if(_fcWriteInputRef.current) _fcWriteInputRef.current.focus(); }, 80);
+    }
+  }, [tab, fcStyle, fcLearnStep, flashIdx, flashDeck.length, fcWriteAns]);
+
+  useEffect(function(){
+    if(tab !== "flashcards" || flashDeck.length === 0 || fcStyle !== "flip") return;
+    var onKey = function(e) {
+      var tag = e.target && e.target.tagName;
+      if(tag === "INPUT" || tag === "TEXTAREA" || showAiModal) return;
+      if(e.code === "Space" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        setFlashFlipped(function(f){ return !f; });
+      } else if(e.key === "r" || e.key === "R") {
+        if(flashDeck[flashIdx]) speak(flashDeck[flashIdx][1], "fck_"+flashDeck[flashIdx][0]);
+      } else if(flashFlipped && (e.key === "1" || e.key === "ArrowLeft")) {
+        e.preventDefault(); flashAnswer(1);
+      } else if(flashFlipped && e.key === "2") {
+        e.preventDefault(); flashAnswer(3);
+      } else if(flashFlipped && (e.key === "3" || e.key === "ArrowRight")) {
+        e.preventDefault(); flashAnswer(5);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return function(){ window.removeEventListener("keydown", onKey); };
+  }, [tab, fcStyle, flashDeck, flashIdx, flashFlipped, flashStats, showAiModal]);
 
   // === Progress/Stats helpers ===
   var getStreak = function() {
@@ -3408,7 +3870,7 @@ function App() {
   var langNotes = Object.keys(notes).length;
   var learnedCount = W.filter(function(w){return getStatus(w[0])==="learned";}).length;
   var reviewCount = W.filter(function(w){return getStatus(w[0])==="review";}).length;
-  var changeLang = function(l) { clearQuizTimers(); stopSeqAudio(); stopPronunciation(); stopPodcast(); stopChatMic(); setShowMoreMenu(false); setReaderPlayingIdx(-1); setReaderTrans({}); setPodQueue([]); setChatMsgs([]); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
+  var changeLang = function(l) { clearQuizTimers(); clearFlashTimers(); stopSeqAudio(); stopPronunciation(); stopPodcast(); stopChatMic(); setShowMoreMenu(false); setReaderPlayingIdx(-1); setReaderTrans({}); setPodQueue([]); setChatMsgs([]); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
 
   var HOMO = hasHomo?LD[lang].homo:[];
   var PHRASES = hasPhrases?LD[lang].phrases:{};
@@ -3448,6 +3910,7 @@ function App() {
   var activeMoreObj = moreTabs.find(function(mt){ return mt[0] === tab; });
   var switchTabClean = function(id){
     clearQuizTimers();
+    clearFlashTimers();
     stopSeqAudio();
     stopPronunciation();
     stopPodcast();
@@ -3461,7 +3924,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v42")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v43")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -4642,114 +5105,391 @@ function App() {
 
       tab==="flashcards"&&(function(){
         var fcHistory = getActivityHistory().filter(function(a){return a.type==="flashcards";}).slice(0,5);
-        return h("div",{style:{maxWidth:620,margin:"0 auto"}},
-          flashSummary ? h("div",{style:{background:T.card,borderRadius:16,padding:26,border:"1px solid "+T.border,textAlign:"center"}},
+        var activeModeObj = fcModeMeta(fcStyle);
+        var curCard = flashDeck[flashIdx] || null;
+        var totalMatchRounds = Math.max(1, Math.ceil(flashDeck.length / 6));
+        var bestMatchSec = fcMatchBest[lang];
+
+        var handleSwipeDown = function(e) {
+          if(e.target && e.target.closest && e.target.closest("button")) return;
+          _fcDragRef.current = {down:true, startX:e.clientX, startY:e.clientY, moved:false};
+          setFcSwipe({dx:0, active:true});
+        };
+        var handleSwipeMove = function(e) {
+          if(!_fcDragRef.current.down) return;
+          var dx = e.clientX - _fcDragRef.current.startX;
+          var dy = e.clientY - _fcDragRef.current.startY;
+          if(Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+            _fcDragRef.current.moved = true;
+            setFcSwipe({dx: Math.max(-180, Math.min(180, dx)), active:true});
+          }
+        };
+        var handleSwipeUp = function() {
+          if(!_fcDragRef.current.down) return;
+          var dx = fcSwipe.dx;
+          var wasMoved = _fcDragRef.current.moved;
+          _fcDragRef.current.down = false;
+          setFcSwipe({dx:0, active:false});
+          if(wasMoved && dx > 78) { flashAnswer(5); return; }
+          if(wasMoved && dx < -78) { flashAnswer(1); return; }
+          if(!wasMoved) { setFlashFlipped(function(f){ return !f; }); }
+        };
+
+        return h("div",{style:{maxWidth:660,margin:"0 auto"}},
+          flashSummary ? h("div",{style:{background:T.card,borderRadius:16,padding:24,border:"1px solid "+T.border,textAlign:"center"}},
             h("div",{style:{fontSize:42,marginBottom:8}},"\u{1F3C6}"),
-            h("div",{style:{fontSize:20,fontWeight:800,color:T.accentLt,marginBottom:4}},"Flashcards Conclu\u00EDdos!"),
-            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:16}},flashSummary.mode+" \u00B7 Salvo automaticamente em Progresso"),
-            h("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:16}},
+            h("div",{style:{fontSize:20,fontWeight:800,color:T.accentLt,marginBottom:4}},"Sess\u00E3o Conclu\u00EDda!"),
+            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},flashSummary.mode+" \u00B7 Salvo em Progresso"),
+            h("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:14}},
               h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #22C55E44"}},
                 h("div",{style:{fontSize:24,fontWeight:800,color:"#22C55E"}},flashSummary.correct),
-                h("div",{style:{fontSize:11,color:T.textSec}},"\u2705 J\u00E1 sabia")
+                h("div",{style:{fontSize:11,color:T.textSec}},"\u2705 Acertos / Dom\u00EDnio")
               ),
               h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #F59E0B44"}},
                 h("div",{style:{fontSize:24,fontWeight:800,color:"#F59E0B"}},flashSummary.review||0),
                 h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F504} Revis\u00E3o")
               ),
-              h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #EF444444"}},
-                h("div",{style:{fontSize:24,fontWeight:800,color:"#EF4444"}},flashSummary.learning||0),
-                h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F4D6} Aprendendo")
+              h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #8B5CF644"}},
+                h("div",{style:{fontSize:24,fontWeight:800,color:"#A78BFA"}},
+                  flashSummary.maxCombo !== undefined ? ("\u{1F525} x"+flashSummary.maxCombo) :
+                  flashSummary.bestTime !== undefined ? (flashSummary.bestTime.toFixed(1)+"s") :
+                  (flashSummary.pct+"%")
+                ),
+                h("div",{style:{fontSize:11,color:T.textSec}},
+                  flashSummary.maxCombo !== undefined ? "Melhor Combo" :
+                  flashSummary.bestTime !== undefined ? "\u23F1\uFE0F Tempo" :
+                  "Aproveitamento"
+                )
               )
             ),
             h("div",{style:{fontSize:14,fontWeight:700,color:T.text,marginBottom:12}},"Dom\u00EDnio da rodada: "+flashSummary.pct+"% ("+flashSummary.correct+"/"+flashSummary.total+")"),
-            flashSummary.missed && flashSummary.missed.length > 0 && h("div",{style:{textAlign:"left",background:T.bg,borderRadius:10,padding:12,marginBottom:16,border:"1px solid "+T.border}},
+            flashSummary.missed && flashSummary.missed.length > 0 && h("div",{style:{textAlign:"left",background:T.bg,borderRadius:10,padding:12,marginBottom:14,border:"1px solid "+T.border}},
               h("div",{style:{fontSize:12,fontWeight:700,color:"#F59E0B",marginBottom:8}},"\u{1F504} Palavras para refor\u00E7ar ("+flashSummary.missed.length+"):"),
               flashSummary.missed.map(function(m,idx){
-                return h("div",{key:idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 0",borderBottom:idx<flashSummary.missed.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                return h("div",{key:idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 0",borderBottom:idx<flashSummary.missed.length-1?"1px solid "+T.border:"none",fontSize:12,gap:6}},
                   h("span",null,h("strong",{style:{color:T.text}},m.w)," \u2014 ",h("span",{style:{color:T.textSec}},m.pt)),
-                  h("button",{onClick:function(){speak(m.w,"fcm_"+m.id)},style:{padding:"2px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}")
+                  h("div",{style:{display:"flex",gap:4,flexShrink:0}},
+                    h("button",{onClick:function(){speak(m.w,"fcm_"+m.id)},style:{padding:"2px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}"),
+                    h("button",{onClick:function(){openAiModal(m.w,"toPt")},style:{padding:"2px 7px",borderRadius:6,border:"none",background:"#6366F1",color:"#fff",cursor:"pointer",fontSize:10,fontWeight:700}},"\u2728")
+                  )
                 );
+              })
+            ),
+            h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Testar o mesmo grupo em outro modelo:"),
+            h("div",{style:{display:"flex",justifyContent:"center",gap:6,flexWrap:"wrap",marginBottom:14}},
+              FC_MODES.map(function(m){
+                return h("button",{key:m.id,onClick:function(){startFlashcards(_fcSourceRef.current.source,_fcSourceRef.current.customDeck,m.id);},style:{padding:"6px 10px",borderRadius:8,border:"1px solid "+m.color+"66",background:fcStyle===m.id?m.color:T.bg,color:fcStyle===m.id?"#fff":T.text,cursor:"pointer",fontSize:11,fontWeight:700}},m.icon+" "+m.name);
               })
             ),
             h("div",{style:{display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
-              h("button",{onClick:function(){setFlashSummary(null);},style:{padding:"10px 20px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"Novo Baralho"),
-              h("button",{onClick:function(){setFlashSummary(null);setTab("progress");},style:{padding:"10px 20px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:600}},"\u{1F4CA} Ver em Progresso")
+              h("button",{onClick:function(){setFlashSummary(null);},style:{padding:"10px 18px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"Novo Baralho"),
+              h("button",{onClick:function(){setFlashSummary(null);setTab("progress");},style:{padding:"10px 18px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:600}},"\u{1F4CA} Ver em Progresso")
             )
-          ) : flashDeck.length === 0 ? h("div",{style:{textAlign:"center",padding:20}},
-            h("div",{style:{fontSize:44,marginBottom:10}},"\u{1F0CF}"),
-            h("div",{style:{fontSize:18,fontWeight:700,marginBottom:8,color:T.accentLt}},"Modo Flashcard ("+LANG_META[lang].name+")"),
-            h("div",{style:{fontSize:13,color:T.textSec,marginBottom:18}},flashCatMode?"Escolha uma categoria:":"Escolha um grupo de palavras para estudar:"),
+
+          ) : flashDeck.length === 0 ? h("div",{style:{textAlign:"center",padding:"10px 6px 20px"}},
+            h("div",{style:{fontSize:20,fontWeight:800,marginBottom:4,color:T.accentLt}},"\u{1F0CF} Est\u00FAdio de Flashcards ("+LANG_META[lang].flag+" "+LANG_META[lang].name+")"),
+            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},"Escolha um modelo interativo e o baralho para treinar:"),
+
+            // Seletor dos 5 Modelos Interativos
+            h("div",{className:"fc-mode-grid"},
+              FC_MODES.map(function(m){
+                var sel = fcStyle === m.id;
+                return h("button",{key:m.id,onClick:function(){setFcStyle(m.id);},style:{padding:"10px 8px",borderRadius:12,border:sel?("2px solid "+m.color):("1px solid "+T.border),background:sel?(m.color+"22"):T.card,color:T.text,cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:3,textAlign:"center",boxShadow:sel?("0 0 0 1px "+m.color+"44"):"none"}},
+                  h("span",{style:{fontSize:22,lineHeight:1.1}},m.icon),
+                  h("span",{style:{fontSize:12,fontWeight:800,color:sel?m.color:T.text}},m.name),
+                  h("span",{style:{fontSize:9,fontWeight:700,padding:"1px 6px",borderRadius:6,background:sel?m.color:T.bg,color:sel?"#fff":T.textMuted}},m.tag)
+                );
+              })
+            ),
+
+            // Descrição + opções do modelo selecionado
+            h("div",{style:{background:T.card,border:"1px solid "+activeModeObj.color+"55",borderRadius:12,padding:"10px 14px",marginBottom:14,textAlign:"left"}},
+              h("div",{style:{fontSize:12,fontWeight:700,color:activeModeObj.color,marginBottom:4}},activeModeObj.icon+" "+activeModeObj.name+" \u2014 "+activeModeObj.desc),
+              h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,alignItems:"center",marginTop:8}},
+                fcStyle === "flip" && h("div",{style:{display:"flex",gap:4,alignItems:"center",flexWrap:"wrap"}},
+                  h("span",{style:{fontSize:11,color:T.textMuted}},"Frente:"),
+                  [
+                    ["lang2pt", LANG_META[lang].flag+" \u2192 PT"],
+                    ["pt2lang", "PT \u2192 "+LANG_META[lang].flag],
+                    ["audio", "\u{1F3A7} S\u00F3 \u00C1udio"]
+                  ].map(function(opt){
+                    var on = fcDirection === opt[0];
+                    return h("button",{key:opt[0],onClick:function(){setFcDirection(opt[0]);},style:{padding:"4px 9px",borderRadius:7,border:"1px solid "+(on?activeModeObj.color:T.border),background:on?activeModeObj.color:T.bg,color:on?"#fff":T.textSec,cursor:"pointer",fontSize:11,fontWeight:700}},opt[1]);
+                  })
+                ),
+                h("div",{style:{display:"flex",gap:4,alignItems:"center"}},
+                  h("span",{style:{fontSize:11,color:T.textMuted}},fcStyle==="match"?"Pares:":"Cartas:"),
+                  (fcStyle==="match" ? [6,12,18] : [10,20,30]).map(function(n){
+                    var on = fcDeckSize === n || (fcStyle==="match" && fcDeckSize>18 && n===18);
+                    return h("button",{key:n,onClick:function(){setFcDeckSize(n);},style:{padding:"4px 8px",borderRadius:7,border:"1px solid "+(on?T.accentLt:T.border),background:on?T.accent:T.bg,color:on?"#fff":T.textSec,cursor:"pointer",fontSize:11,fontWeight:700}},n);
+                  })
+                ),
+                (fcStyle === "flip" || fcStyle === "speed") && h("button",{onClick:function(){setFcAutoAudio(!fcAutoAudio);},style:{padding:"4px 9px",borderRadius:7,border:"1px solid "+(fcAutoAudio?"#22C55E":T.border),background:fcAutoAudio?"rgba(34,197,94,0.15)":T.bg,color:fcAutoAudio?"#4ADE80":T.textMuted,cursor:"pointer",fontSize:11,fontWeight:700}},fcAutoAudio?"\u{1F50A} Auto-\u00E1udio ON":"\u{1F507} Auto-\u00E1udio OFF"),
+                fcStyle === "match" && bestMatchSec && h("span",{style:{fontSize:11,fontWeight:700,color:"#38BDF8",marginLeft:"auto"}},"\u{1F3C5} Recorde: "+bestMatchSec.toFixed(1)+"s")
+              )
+            ),
+
+            // Escolha do Grupo / Categoria
             flashCatMode ? h("div",{style:{display:"flex",flexDirection:"column",gap:8,alignItems:"center"}},
-              h("button",{onClick:function(){setFlashCatMode(false);},style:{padding:"8px 20px",borderRadius:10,border:"1px solid "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:12,fontWeight:600,marginBottom:4}},"\u2190 Voltar"),
-              h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,justifyContent:"center",maxWidth:520}},
+              h("button",{onClick:function(){setFlashCatMode(false);},style:{padding:"7px 18px",borderRadius:10,border:"1px solid "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:12,fontWeight:600,marginBottom:4}},"\u2190 Voltar aos grupos"),
+              h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,justifyContent:"center",maxWidth:560}},
                 CATS.filter(function(c){return c.id!=="all";}).map(function(c){
                   var count=W.filter(function(w){return w[5]===c.id;}).length;
                   if(count===0)return null;
-                  return h("button",{key:c.id,onClick:function(){startFlashcards("cat:"+c.id);setFlashCatMode(false);},style:{padding:"10px 16px",borderRadius:12,border:"none",cursor:"pointer",fontSize:13,fontWeight:600,background:c.color||T.accent,color:"#fff",minWidth:120,opacity:count<3?0.6:1,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                  return h("button",{key:c.id,onClick:function(){startFlashcards("cat:"+c.id);setFlashCatMode(false);},style:{padding:"10px 14px",borderRadius:12,border:"none",cursor:"pointer",fontSize:12,fontWeight:700,background:c.color||T.accent,color:"#fff",minWidth:118,opacity:count<3?0.65:1,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
                     h("span",null,c.label),
-                    h("span",{style:{fontSize:11,opacity:0.85}},count+" palavras")
+                    h("span",{style:{fontSize:10,opacity:0.88}},count+" palavras")
                   );
                 })
               )
-            ) : h("div",{style:{display:"flex",flexDirection:"column",gap:10,alignItems:"center"}},
-              h("button",{onClick:function(){startFlashcards("all")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F4DA} Todas ("+W.length+")"),
-              reviewCount > 0 && h("button",{onClick:function(){startFlashcards("review")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F504} Para Revis\u00E3o ("+reviewCount+")"),
-              getDueWords().length > 0 && h("button",{onClick:function(){startFlashcards("due")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u23F0 Vencidas Hoje ("+getDueWords().length+")"),
-              (W.length-learnedCount-reviewCount) > 0 && h("button",{onClick:function(){startFlashcards("new")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F195} Novas ("+(W.length-learnedCount-reviewCount)+")"),
-              notedWords.length > 0 && h("button",{onClick:function(){startFlashcards("noted")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#EC4899",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F4DD} Com Notas ("+notedWords.length+")"),
-              h("div",{style:{width:270,height:1,background:T.border,margin:"4px 0"}}),
-              h("button",{onClick:function(){setFlashCatMode(true);},style:{padding:"12px 30px",borderRadius:12,border:"2px dashed "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F3F7}\uFE0F Por Categoria")
+            ) : h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(175px,1fr))",gap:8,maxWidth:580,margin:"0 auto"}},
+              h("button",{onClick:function(){startFlashcards("all")},style:{padding:"13px 16px",borderRadius:12,border:"none",background:activeModeObj.color,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700,boxShadow:"0 3px 12px rgba(0,0,0,0.2)"}},"\u{1F4DA} Todas ("+W.length+")"),
+              reviewCount > 0 && h("button",{onClick:function(){startFlashcards("review")},style:{padding:"13px 16px",borderRadius:12,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F504} Para Revis\u00E3o ("+reviewCount+")"),
+              getDueWords().length > 0 && h("button",{onClick:function(){startFlashcards("due")},style:{padding:"13px 16px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u23F0 Vencidas Hoje ("+getDueWords().length+")"),
+              (W.length-learnedCount-reviewCount) > 0 && h("button",{onClick:function(){startFlashcards("new")},style:{padding:"13px 16px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F195} Novas ("+(W.length-learnedCount-reviewCount)+")"),
+              notedWords.length > 0 && h("button",{onClick:function(){startFlashcards("noted")},style:{padding:"13px 16px",borderRadius:12,border:"none",background:"#EC4899",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F4DD} Com Notas ("+notedWords.length+")"),
+              h("button",{onClick:function(){setFlashCatMode(true);},style:{padding:"13px 16px",borderRadius:12,border:"2px dashed "+T.border,background:T.card,color:T.text,cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F3F7}\uFE0F Por Categoria")
             ),
-            fcHistory.length > 0 && h("div",{style:{marginTop:22,textAlign:"left",background:T.card,borderRadius:12,padding:14,border:"1px solid "+T.border}},
+
+            fcHistory.length > 0 && h("div",{style:{marginTop:20,textAlign:"left",background:T.card,borderRadius:12,padding:14,border:"1px solid "+T.border}},
               h("div",{style:{fontSize:12,fontWeight:700,color:T.accentLt,marginBottom:8}},"\u{1F4DC} \u00DAltimas sess\u00F5es de Flashcards ("+LANG_META[lang].name+")"),
               fcHistory.map(function(s,idx){
-                return h("div",{key:s.ts||idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:idx<fcHistory.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                return h("div",{key:s.ts||idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:idx<fcHistory.length-1?"1px solid "+T.border:"none",fontSize:12,gap:8}},
                   h("span",{style:{color:T.text}},s.date.slice(5)+" "+(s.time||"")+" \u00B7 ",h("strong",null,s.mode)),
-                  h("span",{style:{fontWeight:700,color:s.pct>=70?"#4ADE80":"#F59E0B"}},"\u2705 "+s.correct+"/"+s.total+" ("+s.pct+"%)")
+                  h("span",{style:{fontWeight:700,color:s.pct>=70?"#4ADE80":"#F59E0B",whiteSpace:"nowrap"}},"\u2705 "+s.correct+"/"+s.total+" ("+s.pct+"%)")
                 );
               })
             )
-          ) : h("div",null,
-            h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,gap:8}},
-              h("span",{style:{fontSize:12,color:T.textSec}},(flashIdx+1)+"/"+flashDeck.length+" \u00B7 \u2705 "+flashStats.known),
-              h("div",{style:{flex:1,height:6,borderRadius:3,background:T.border}},
-                h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
-              ),
-              h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel);},style:{padding:"5px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},(flashStats.known+flashStats.review+flashStats.learning)>0?"\u{1F4BE} Encerrar e Salvar":"Sair")
-            ),
-            h("div",{onClick:function(){setFlashFlipped(!flashFlipped)},style:{background:T.flashBg,border:"2px solid "+(flashFlipped?T.accentLt:T.flashBorder),borderRadius:16,padding:28,minHeight:230,display:"flex",flexDirection:"column",justifyContent:"center",alignItems:"center",cursor:"pointer",transition:"all .3s",boxShadow:"0 4px 20px rgba(0,0,0,0.15)"}},
-              !flashFlipped ? h("div",{style:{textAlign:"center"}},
-                h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:8}},"Toque no cart\u00E3o para virar"),
-                h("div",{style:{fontSize:28,fontWeight:700,color:T.accentLt,marginBottom:10}},flashDeck[flashIdx][1]),
-                h("div",{style:{display:"flex",gap:6,justifyContent:"center",marginBottom:8}},
-                  h("button",{onClick:function(e){e.stopPropagation();speak(flashDeck[flashIdx][1],"fc_"+flashDeck[flashIdx][0]);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12,fontWeight:600}},"\u{1F50A} Ouvir"),
-                  h("button",{onClick:function(e){e.stopPropagation();speakSlow(flashDeck[flashIdx][1],"fcs_"+flashDeck[flashIdx][0]);},style:{padding:"5px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:12}},"\u{1F422}")
+
+          ) : (function(){
+            // ==================== MODO 2: COMBINAR PARES (MATCH) ====================
+            if(fcStyle === "match") {
+              var secStr = (fcMatchElapsed / 10).toFixed(1) + "s";
+              var remainingPairs = fcMatchTiles.filter(function(t){ return !t.matched; }).length / 2;
+              return h("div",null,
+                h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,gap:8,flexWrap:"wrap"}},
+                  h("span",{style:{fontSize:12,fontWeight:700,color:"#38BDF8"}},"\u{1F9E9} Rodada "+(fcMatchRound+1)+"/"+totalMatchRounds+" \u00B7 Restam "+remainingPairs),
+                  h("div",{style:{display:"flex",gap:8,alignItems:"center"}},
+                    h("span",{style:{padding:"4px 10px",borderRadius:8,background:T.card,border:"1px solid #0EA5E966",fontSize:13,fontWeight:800,color:"#38BDF8",fontVariantNumeric:"tabular-nums"}},"\u23F1\uFE0F "+secStr),
+                    fcMatchErrors > 0 && h("span",{style:{fontSize:11,fontWeight:700,color:"#F87171"}},"\u274C "+fcMatchErrors),
+                    h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel, {bestTime: fcMatchElapsed/10});},style:{padding:"5px 10px",borderRadius:7,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:11,fontWeight:600}},(flashStats.known+flashStats.review)>0?"\u{1F4BE} Salvar":"Sair")
+                  )
                 ),
-                h("div",{style:{fontSize:10,color:T.textMuted,fontStyle:"italic"}},(catObj(flashDeck[flashIdx][5])||{}).label||"")
-              ) : h("div",{style:{textAlign:"center"}},
-                h("div",{style:{fontSize:12,color:T.accentLt,fontWeight:700,marginBottom:6}},flashDeck[flashIdx][1]),
-                h("div",{style:{fontSize:22,fontWeight:700,color:T.text,marginBottom:8}},flashDeck[flashIdx][2]),
-                flashDeck[flashIdx][3] && h("div",{style:{fontSize:13,color:T.exText,marginTop:6,lineHeight:1.5,maxWidth:440}},flashDeck[flashIdx][3]),
-                flashDeck[flashIdx][4] && h("div",{style:{fontSize:11,color:T.exPt,marginTop:4}},"\u{1F1E7}\u{1F1F7} "+flashDeck[flashIdx][4]),
-                flashDeck[flashIdx][6] && h("div",{style:{fontSize:11,color:"#F59E0B",marginTop:6,whiteSpace:"pre-line"}},flashDeck[flashIdx][6]),
-                h("div",{style:{display:"flex",gap:6,justifyContent:"center",flexWrap:"wrap",marginTop:10}},flashDeck[flashIdx][3] && h("button",{onClick:function(e){e.stopPropagation();speak(flashDeck[flashIdx][3],"fcex_"+flashDeck[flashIdx][0]);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A} Ouvir frase"),h("button",{onClick:function(e){e.stopPropagation();openAiModal(flashDeck[flashIdx][1],"toPt");},style:{padding:"5px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2728 Explicar"))
-              )
-            ),
-            flashFlipped && h("div",{style:{display:"flex",justifyContent:"center",gap:8,marginTop:16,flexWrap:"wrap"}},
-              h("button",{onClick:function(){flashAnswer(1)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#EF4444",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-                h("span",null,"\u{1F4D6} Aprendendo"),
-                h("span",{style:{fontSize:10,opacity:0.85}},"(revisar amanh\u00E3)")
+                fcMatchRoundDone ? h("div",{style:{background:T.card,borderRadius:16,padding:26,border:"2px solid #0EA5E9",textAlign:"center"}},
+                  h("div",{style:{fontSize:40,marginBottom:6}},"\u26A1"),
+                  h("div",{style:{fontSize:19,fontWeight:800,color:"#38BDF8",marginBottom:4}},"Tabuleiro Limpo em "+secStr+"!"),
+                  bestMatchSec && h("div",{style:{fontSize:12,color:"#4ADE80",fontWeight:700,marginBottom:14}},"\u{1F3C5} Seu melhor tempo em "+LANG_META[lang].name+": "+bestMatchSec.toFixed(1)+"s"),
+                  h("div",{style:{display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
+                    (fcMatchRound + 1) < totalMatchRounds && h("button",{onClick:function(){buildFcMatchRound(flashDeck, fcMatchRound + 1);},style:{padding:"11px 20px",borderRadius:10,border:"none",background:"#0EA5E9",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:800}},"Pr\u00F3xima Rodada ("+(fcMatchRound+2)+"/"+totalMatchRounds+") \u2192"),
+                    h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel, {bestTime: fcMatchElapsed/10});},style:{padding:"11px 18px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F4BE} Encerrar e Salvar")
+                  )
+                ) : h("div",null,
+                  h("div",{style:{fontSize:11,color:T.textMuted,textAlign:"center",marginBottom:10}},"Toque em uma palavra em "+LANG_META[lang].name+" e na tradu\u00E7\u00E3o correspondente em portugu\u00EAs:"),
+                  h("div",{className:"fc-match-grid"},
+                    fcMatchTiles.map(function(tile){
+                      var isSel = fcMatchSel === tile.uid;
+                      var isWrong = fcMatchWrong.indexOf(tile.uid) >= 0;
+                      var isTarget = tile.side === "w";
+                      var cls = "fc-tile" + (tile.matched ? " fc-tile-matched" : "") + (isWrong ? " fc-tile-wrong" : "");
+                      return h("button",{key:tile.uid,className:cls,onClick:function(){handleFcMatchClick(tile);},style:{
+                        background: isSel ? (isTarget ? "#4F46E5" : "#0284C7") : T.card,
+                        color: isSel ? "#fff" : (isTarget ? T.accentLt : T.text),
+                        border: "2px solid " + (isSel ? "#A5B4FC" : (isTarget ? T.accent+"55" : T.border))
+                      }},
+                        h("span",{style:{fontSize:9,opacity:0.7,marginBottom:3,fontWeight:700}},isTarget ? (LANG_META[lang].flag+" "+lang.toUpperCase()) : "\u{1F1E7}\u{1F1F7} PT"),
+                        h("span",null,tile.text)
+                      );
+                    })
+                  )
+                )
+              );
+            }
+
+            // ==================== MODO 3: REVISÃO RELÂMPAGO (SPEED) ====================
+            if(fcStyle === "speed" && curCard) {
+              var pctBar = Math.max(0, Math.min(100, (fcSpeedTime / 60) * 100));
+              var barColor = fcSpeedTime > 30 ? "#22C55E" : fcSpeedTime > 15 ? "#F59E0B" : "#EF4444";
+              var hearts = "";
+              for(var hi=0; hi<3; hi++) hearts += (hi < fcSpeedLives ? "\u2764\uFE0F" : "\u{1F5A4}");
+              return h("div",null,
+                h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,gap:8}},
+                  h("span",{style:{fontSize:14,letterSpacing:2}},hearts),
+                  h("span",{style:{fontSize:12,fontWeight:800,color:fcSpeedCombo>=2?"#F59E0B":T.textSec}},(flashIdx+1)+"/"+flashDeck.length+(fcSpeedCombo>=2?(" \u00B7 \u{1F525} Combo x"+fcSpeedCombo):"")),
+                  h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel, {maxCombo:fcSpeedMaxCombo,livesLeft:fcSpeedLives});},style:{padding:"5px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},"\u{1F4BE} Encerrar")
+                ),
+                h("div",{style:{width:"100%",height:8,borderRadius:4,background:T.border,overflow:"hidden",marginBottom:14}},
+                  h("div",{style:{width:pctBar+"%",height:8,background:barColor,transition:"width .1s linear"}})
+                ),
+                h("div",{style:{background:T.flashBg,border:"2px solid "+barColor+"88",borderRadius:16,padding:"24px 18px",textAlign:"center",marginBottom:14}},
+                  h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"\u26A1 Escolha r\u00E1pido antes do tempo acabar ("+(fcSpeedTime/10).toFixed(1)+"s)"),
+                  h("div",{style:{fontSize:28,fontWeight:800,color:T.accentLt,marginBottom:8}},curCard[1]),
+                  h("button",{onClick:function(){speak(curCard[1],"fcs_"+curCard[0]);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12,fontWeight:600}},"\u{1F50A} Ouvir")
+                ),
+                h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+                  fcSpeedOpts.map(function(opt){
+                    var bg = T.card, bd = T.border, col = T.text;
+                    if(fcSpeedAns) {
+                      if(opt[0] === curCard[0]) { bg = "rgba(34,197,94,0.25)"; bd = "#22C55E"; col = "#4ADE80"; }
+                      else if(fcSpeedAns.selectedId === opt[0]) { bg = "rgba(239,68,68,0.25)"; bd = "#EF4444"; col = "#F87171"; }
+                    }
+                    return h("button",{key:opt[0],disabled:fcSpeedAns!==null,onClick:function(){answerFcSpeed(opt[0]);},style:{padding:"15px 12px",borderRadius:12,border:"2px solid "+bd,background:bg,color:col,cursor:fcSpeedAns?"default":"pointer",fontSize:14,fontWeight:700,minHeight:62}},opt[2]);
+                  })
+                ),
+                fcSpeedAns && !fcSpeedAns.correct && h("div",{style:{marginTop:10,textAlign:"center",fontSize:12,fontWeight:700,color:"#F87171"}},fcSpeedAns.timeout ? ("\u23F0 Tempo esgotado! Resposta: "+curCard[2]) : ("\u274C Era: "+curCard[2]))
+              );
+            }
+
+            // ==================== MODO 4 & 5: DIGITAR (WRITE) OU APRENDER (LEARN) ====================
+            if((fcStyle === "write" || fcStyle === "learn") && curCard) {
+              var isWriteStep = fcStyle === "write" || fcLearnStep === "write";
+              var isAudioChoice = fcStyle === "learn" && fcLearnStep === "audio";
+              var isRetryCard = (fcRetryMap[curCard[0]] || 0) > 0;
+              return h("div",null,
+                h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,gap:8}},
+                  h("span",{style:{fontSize:12,color:T.textSec,fontWeight:700}},(flashIdx+1)+"/"+flashDeck.length+" \u00B7 \u2705 "+flashStats.known+(isRetryCard?" \u00B7 \u{1F501} Refor\u00E7o":"")),
+                  h("div",{style:{flex:1,height:6,borderRadius:3,background:T.border}},
+                    h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:activeModeObj.color,transition:"width .3s"}})
+                  ),
+                  h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel);},style:{padding:"5px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},(flashStats.known+flashStats.review)>0?"\u{1F4BE} Salvar":"Sair")
+                ),
+
+                isWriteStep ? h("div",{style:{background:T.flashBg,border:"2px solid "+(fcWriteAns?(fcWriteAns.correct?"#22C55E":"#EF4444"):activeModeObj.color+"77"),borderRadius:16,padding:"22px 18px",textAlign:"center"}},
+                  h("div",{style:{display:"flex",justifyContent:"center",gap:6,marginBottom:8,flexWrap:"wrap"}},
+                    h("span",{style:{fontSize:10,fontWeight:700,padding:"2px 8px",borderRadius:6,background:activeModeObj.color+"28",color:activeModeObj.color}},"\u2328\uFE0F Digite em "+LANG_META[lang].name),
+                    isRetryCard && h("span",{style:{fontSize:10,fontWeight:700,padding:"2px 8px",borderRadius:6,background:"rgba(245,158,11,0.2)",color:"#F59E0B"}},"\u{1F501} Voltou p/ dominar")
+                  ),
+                  h("div",{style:{fontSize:24,fontWeight:800,color:T.text,marginBottom:6}},curCard[2]),
+                  curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,marginBottom:10}},"\u{1F1E7}\u{1F1F7} "+curCard[4]),
+                  fcWriteHint > 0 && !fcWriteAns && h("div",{style:{fontFamily:"monospace",fontSize:17,fontWeight:800,letterSpacing:2,color:"#F59E0B",marginBottom:10}},formatMaskedHint(curCard[1], fcWriteHint)),
+                  h("div",{style:{display:"flex",gap:6,justifyContent:"center",marginBottom:12,flexWrap:"wrap"}},
+                    h("button",{onClick:function(){speak(curCard[1],"fcwh_"+curCard[0]);},style:{padding:"5px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F50A} Ouvir pista"),
+                    !fcWriteAns && h("button",{onClick:function(){setFcWriteHint(function(h0){return h0+1;});},style:{padding:"5px 11px",borderRadius:8,border:"1px solid #F59E0B66",background:T.card,color:"#F59E0B",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F4A1} Dica de letra")
+                  ),
+                  h("form",{onSubmit:function(e){e.preventDefault();submitFcWrite(false);},style:{display:"flex",gap:8,maxWidth:430,margin:"0 auto"}},
+                    h("input",{ref:_fcWriteInputRef,type:"text",value:fcWriteInput,disabled:fcWriteAns!==null,onChange:function(e){setFcWriteInput(e.target.value);},placeholder:"Digite em "+LANG_META[lang].name+"...",autoComplete:"off",autoCapitalize:"none",style:{flex:1,padding:"12px 14px",borderRadius:10,border:"2px solid "+T.border,background:T.bg,color:T.text,fontSize:15,fontWeight:600,outline:"none"}}),
+                    h("button",{type:"submit",disabled:fcWriteAns!==null||!fcWriteInput.trim(),style:{padding:"12px 18px",borderRadius:10,border:"none",background:activeModeObj.color,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:800,opacity:(!fcWriteInput.trim()||fcWriteAns)?0.55:1}},"Verificar")
+                  ),
+                  !fcWriteAns && h("div",{style:{marginTop:10}},
+                    h("button",{onClick:function(){submitFcWrite(true);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:"transparent",color:T.textMuted,cursor:"pointer",fontSize:11}},"N\u00E3o sei \u2014 mostrar e repetir depois")
+                  ),
+                  fcWriteAns && h("div",{style:{marginTop:14,padding:"10px 14px",borderRadius:10,background:fcWriteAns.correct?"rgba(34,197,94,0.16)":"rgba(239,68,68,0.16)",border:"1px solid "+(fcWriteAns.correct?"#22C55E":"#EF4444")}},
+                    h("div",{style:{fontSize:15,fontWeight:800,color:fcWriteAns.correct?"#4ADE80":"#F87171"}},fcWriteAns.correct ? ("\u2705 Exato! "+fcWriteAns.expected) : ("\u274C Resposta certa: "+fcWriteAns.expected)),
+                    !fcWriteAns.correct && h("div",{style:{fontSize:11,color:T.textSec,marginTop:3}},"Esta carta voltou para o final da fila para voc\u00EA dominar!"),
+                    curCard[3] && h("div",{style:{fontSize:12,color:T.exText,marginTop:6}},curCard[3])
+                  )
+                ) : h("div",null,
+                  h("div",{style:{background:T.flashBg,border:"2px solid "+activeModeObj.color+"77",borderRadius:16,padding:"24px 18px",textAlign:"center",marginBottom:12}},
+                    h("div",{style:{fontSize:10,fontWeight:700,color:activeModeObj.color,marginBottom:8}},isAudioChoice ? "\u{1F3A7} ETAPA ESCUTA \u2014 Ou\u00E7a e escolha a tradu\u00E7\u00E3o" : "\u26A1 ETAPA RECONHECIMENTO \u2014 Escolha o significado"),
+                    isAudioChoice ? h("div",null,
+                      h("button",{onClick:function(){speak(curCard[1],"fcla_"+curCard[0]);},style:{padding:"14px 26px",borderRadius:14,border:"none",background:"linear-gradient(135deg,#EC4899,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:18,fontWeight:800,marginBottom:8,boxShadow:"0 4px 14px rgba(236,72,153,0.35)"}},"\u{1F50A} Ouvir Palavra"),
+                      h("div",null,h("button",{onClick:function(){speakSlow(curCard[1],"fclas_"+curCard[0]);},style:{padding:"4px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:11}},"\u{1F422} Devagar"))
+                    ) : h("div",null,
+                      h("div",{style:{fontSize:28,fontWeight:800,color:T.accentLt,marginBottom:8}},curCard[1]),
+                      h("button",{onClick:function(){speak(curCard[1],"fclc_"+curCard[0]);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12,fontWeight:600}},"\u{1F50A} Ouvir")
+                    )
+                  ),
+                  h("div",{style:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}},
+                    fcSpeedOpts.map(function(opt){
+                      var bg = T.card, bd = T.border, col = T.text;
+                      if(fcSpeedAns) {
+                        if(opt[0] === curCard[0]) { bg = "rgba(34,197,94,0.25)"; bd = "#22C55E"; col = "#4ADE80"; }
+                        else if(fcSpeedAns.selectedId === opt[0]) { bg = "rgba(239,68,68,0.25)"; bd = "#EF4444"; col = "#F87171"; }
+                      }
+                      return h("button",{key:opt[0],disabled:fcSpeedAns!==null,onClick:function(){answerFcLearnChoice(opt[0]);},style:{padding:"14px 12px",borderRadius:12,border:"2px solid "+bd,background:bg,color:col,cursor:fcSpeedAns?"default":"pointer",fontSize:14,fontWeight:700,minHeight:58}},opt[2]);
+                    })
+                  ),
+                  fcSpeedAns && !fcSpeedAns.correct && h("div",{style:{marginTop:8,textAlign:"center",fontSize:12,fontWeight:700,color:"#F59E0B"}},curCard[1]+" = "+curCard[2]+" \u00B7 Voltou para refor\u00E7o no modo escrita!")
+                )
+              );
+            }
+
+            // ==================== MODO 1: CLÁSSICO 3D + SWIPE (ANKI / TINDER) ====================
+            if(!curCard) return null;
+            var dx = fcSwipe.dx || 0;
+            var swipeStyle = {
+              transform: "translateX("+dx+"px) rotate("+(dx*0.045)+"deg)",
+              transition: fcSwipe.active ? "none" : "transform .25s ease"
+            };
+            var rightOp = Math.min(1, Math.max(0, (dx - 25) / 65));
+            var leftOp = Math.min(1, Math.max(0, (-dx - 25) / 65));
+            var int1 = previewSrsInterval(curCard[0], 1);
+            var int3 = previewSrsInterval(curCard[0], 3);
+            var int5 = previewSrsInterval(curCard[0], 5);
+
+            return h("div",null,
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,gap:8,flexWrap:"wrap"}},
+                h("span",{style:{fontSize:12,color:T.textSec,fontWeight:700}},(flashIdx+1)+"/"+flashDeck.length+" \u00B7 \u2705 "+flashStats.known),
+                h("div",{style:{flex:1,minWidth:80,height:6,borderRadius:3,background:T.border}},
+                  h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
+                ),
+                h("div",{style:{display:"flex",gap:4}},
+                  h("button",{onClick:function(){setFcDirection(fcDirection==="lang2pt"?"pt2lang":fcDirection==="pt2lang"?"audio":"lang2pt");setFlashFlipped(false);},title:"Trocar frente do cart\u00E3o",style:{padding:"4px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:10,fontWeight:700}},fcDirection==="lang2pt"?(LANG_META[lang].flag+"\u2192PT"):fcDirection==="pt2lang"?("PT\u2192"+LANG_META[lang].flag):"\u{1F3A7}\u2192PT"),
+                  h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel);},style:{padding:"4px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},(flashStats.known+flashStats.review+flashStats.learning)>0?"\u{1F4BE} Salvar":"Sair")
+                )
               ),
-              h("button",{onClick:function(){flashAnswer(3)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-                h("span",null,"\u{1F504} Para Revis\u00E3o"),
-                h("span",{style:{fontSize:10,opacity:0.85}},"(3-14+ dias)")
+
+              h("div",{className:"fc-scene",style:swipeStyle,onPointerDown:handleSwipeDown,onPointerMove:handleSwipeMove,onPointerUp:handleSwipeUp,onPointerCancel:handleSwipeUp},
+                rightOp > 0.05 && h("div",{className:"fc-swipe-stamp",style:{left:16,background:"rgba(34,197,94,0.92)",color:"#fff",opacity:rightOp,transform:"rotate(-8deg)"}},"\u2705 J\u00C1 SABIA"),
+                leftOp > 0.05 && h("div",{className:"fc-swipe-stamp",style:{right:16,background:"rgba(239,68,68,0.92)",color:"#fff",opacity:leftOp,transform:"rotate(8deg)"}},"\u{1F504} REVISAR"),
+                h("div",{className:"fc-card-3d"+(flashFlipped?" is-flipped":"")},
+                  // FRENTE
+                  h("div",{className:"fc-face",style:{background:T.flashBg,border:"2px solid "+T.flashBorder}},
+                    h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:10}},"Toque p/ virar 3D \u00B7 Arraste \u2B05\uFE0F revisar | j\u00E1 sabia \u27A1\uFE0F"),
+                    fcDirection === "pt2lang" ? h("div",null,
+                      h("div",{style:{fontSize:10,fontWeight:700,color:"#38BDF8",marginBottom:4}},"\u{1F1E7}\u{1F1F7} COMO SE DIZ EM "+LANG_META[lang].name.toUpperCase()+"?"),
+                      h("div",{style:{fontSize:26,fontWeight:800,color:T.text,marginBottom:10}},curCard[2]),
+                      curCard[4] && h("div",{style:{fontSize:12,color:T.exPt,maxWidth:420}},curCard[4])
+                    ) : fcDirection === "audio" ? h("div",null,
+                      h("div",{style:{fontSize:11,fontWeight:700,color:"#A78BFA",marginBottom:10}},"\u{1F3A7} MODO S\u00D3 \u00C1UDIO \u2014 Ou\u00E7a e tente lembrar"),
+                      h("div",{style:{display:"flex",gap:8,justifyContent:"center",marginBottom:10}},
+                        h("button",{onClick:function(e){e.stopPropagation();speak(curCard[1],"fc_"+curCard[0]);},style:{padding:"12px 22px",borderRadius:12,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:15,fontWeight:800}},"\u{1F50A} Ouvir"),
+                        h("button",{onClick:function(e){e.stopPropagation();speakSlow(curCard[1],"fcs_"+curCard[0]);},style:{padding:"12px 14px",borderRadius:12,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:15}},"\u{1F422}")
+                      )
+                    ) : h("div",null,
+                      h("div",{style:{fontSize:30,fontWeight:800,color:T.accentLt,marginBottom:12}},curCard[1]),
+                      h("div",{style:{display:"flex",gap:6,justifyContent:"center",marginBottom:8}},
+                        h("button",{onClick:function(e){e.stopPropagation();speak(curCard[1],"fc_"+curCard[0]);},style:{padding:"6px 14px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12,fontWeight:700}},"\u{1F50A} Ouvir"),
+                        h("button",{onClick:function(e){e.stopPropagation();speakSlow(curCard[1],"fcs_"+curCard[0]);},style:{padding:"6px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:12}},"\u{1F422}")
+                      )
+                    ),
+                    h("div",{style:{fontSize:10,color:T.textMuted,fontStyle:"italic",marginTop:8}},(catObj(curCard[5])||{}).label||"")
+                  ),
+                  // VERSO
+                  h("div",{className:"fc-face fc-face-back",style:{background:T.flashBg,border:"2px solid "+T.accentLt}},
+                    h("div",{style:{fontSize:13,color:T.accentLt,fontWeight:800,marginBottom:4}},curCard[1]),
+                    h("div",{style:{fontSize:23,fontWeight:800,color:T.text,marginBottom:8}},curCard[2]),
+                    curCard[3] && h("div",{style:{fontSize:13,color:T.exText,marginTop:4,lineHeight:1.5,maxWidth:460}},curCard[3]),
+                    curCard[4] && h("div",{style:{fontSize:11,color:T.exPt,marginTop:4}},"\u{1F1E7}\u{1F1F7} "+curCard[4]),
+                    curCard[6] && h("div",{style:{fontSize:11,color:"#F59E0B",marginTop:6,whiteSpace:"pre-line"}},curCard[6]),
+                    (notes[curCard[0]] || curCard[7]) && h("div",{style:{fontSize:11,color:"#EC4899",marginTop:6,background:T.bg,padding:"5px 10px",borderRadius:8,maxWidth:440}},"\u{1F4DD} "+(notes[curCard[0]]||curCard[7])),
+                    h("div",{style:{display:"flex",gap:6,justifyContent:"center",flexWrap:"wrap",marginTop:12}},
+                      h("button",{onClick:function(e){e.stopPropagation();speak(curCard[1],"fcb_"+curCard[0]);},style:{padding:"5px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F50A} Palavra"),
+                      curCard[3] && h("button",{onClick:function(e){e.stopPropagation();speak(curCard[3],"fcex_"+curCard[0]);},style:{padding:"5px 11px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F50A} Frase"),
+                      h("button",{onClick:function(e){e.stopPropagation();openAiModal(curCard[1],"toPt");},style:{padding:"5px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2728 Explicar")
+                    )
+                  )
+                )
               ),
-              h("button",{onClick:function(){flashAnswer(5)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-                h("span",null,"\u2705 J\u00E1 sabia"),
-                h("span",{style:{fontSize:10,opacity:0.85}},"(7-21+ dias)")
-              )
-            )
-          )
+
+              flashFlipped ? h("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginTop:14}},
+                h("button",{onClick:function(){flashAnswer(1)},style:{padding:"11px 8px",borderRadius:12,border:"none",background:"#EF4444",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                  h("span",null,"\u{1F4D6} De novo"),
+                  h("span",{style:{fontSize:10,opacity:0.9}},int1+" (1)")
+                ),
+                h("button",{onClick:function(){flashAnswer(3)},style:{padding:"11px 8px",borderRadius:12,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                  h("span",null,"\u{1F504} Revisar"),
+                  h("span",{style:{fontSize:10,opacity:0.9}},int3+" (2)")
+                ),
+                h("button",{onClick:function(){flashAnswer(5)},style:{padding:"11px 8px",borderRadius:12,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                  h("span",null,"\u2705 J\u00E1 sabia"),
+                  h("span",{style:{fontSize:10,opacity:0.9}},int5+" (3)")
+                )
+              ) : h("div",{style:{textAlign:"center",marginTop:12}},
+                h("button",{onClick:function(){setFlashFlipped(true);},style:{padding:"10px 26px",borderRadius:10,border:"1px solid "+T.accentLt,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:13,fontWeight:700}},"Virar Cart\u00E3o (Espa\u00E7o)")
+              ),
+              h("div",{style:{textAlign:"center",fontSize:10,color:T.textMuted,marginTop:8}},"PC: Espa\u00E7o vira \u00B7 1/2/3 avalia \u00B7 R ouve | Celular: arraste \u2B05\uFE0F ou \u27A1\uFE0F")
+            );
+          })()
         );
       })(),
 
