@@ -1,6 +1,6 @@
 {
-  "name": "Projeto Línguas do Saulo",
-  "short_name": "Línguas",
+  "name": "Projeto Línguas",
+  "short_name": "Projeto Línguas",
   "description": "Estudo de inglês, espanhol, francês e italiano: vocabulário, flashcards, quiz e revisão.",
   "lang": "pt-BR",
   "start_url": ".",
@@ -10,7 +10,17 @@
   "background_color": "#0F172A",
   "theme_color": "#0F172A",
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
   ]
 }
