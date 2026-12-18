@@ -7,11 +7,11 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Línguas do Saulo">
+<meta name="apple-mobile-web-app-title" content="Projeto Línguas">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
-<title>Projeto Línguas do Saulo</title>
+<title>Projeto Línguas</title>
 <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
 <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"></script>
@@ -777,7 +777,7 @@ function ProfileScreen(props) {
       h("button",{onClick:function(){setTheme(theme==="dark"?"light":"dark")},style:{padding:"6px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:13}},theme==="dark"?"\u2600\uFE0F Claro":"\u{1F319} Escuro")
     ),
     h("div",{style:{fontSize:52,marginBottom:10}},"\u{1F30D}"),
-    h("div",{style:{fontSize:26,fontWeight:800,color:T.accentLt,marginBottom:4}},"Projeto L\u00EDnguas do Saulo"),
+    h("div",{style:{fontSize:26,fontWeight:800,color:T.accentLt,marginBottom:4}},"Projeto L\u00EDnguas"),
     h("div",{style:{fontSize:13,color:T.textMuted,marginBottom:6}},total+" palavras \u00B7 4 idiomas"),
     h("div",{style:{display:"flex",gap:8,marginBottom:24,flexWrap:"wrap",justifyContent:"center"}},
       Object.entries(LANG_META).map(function(e){var k=e[0],v=e[1];return h("span",{key:k,style:{padding:"3px 10px",borderRadius:12,fontSize:11,background:T.card,color:T.textSec,border:"1px solid "+T.border}},v.flag+" "+v.name+" ("+LD[k].words.length+")");})
@@ -2026,8 +2026,8 @@ function App() {
     var bat = [
       "@echo off",
       "chcp 65001 >nul",
-      "title Projeto Linguas do Saulo - Rotina 45 min",
-      "start \"\" \"https://rodriguessaulosilva-lang.github.io/odireitodoapostador/\"",
+      "title Projeto Linguas - Rotina 45 min",
+      "start \"\" \"https://rodriguessaulosilva-lang.github.io/projetolinguas/\"",
       "powershell -NoProfile -Command \"Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = 0; $s.Speak('Saulo, hora dos seus 45 minutos de ingles no Projeto Linguas! Vamos comecar!');\"",
       "exit"
     ].join("\r\n");
@@ -2035,7 +2035,7 @@ function App() {
     var url = URL.createObjectURL(blob);
     var a = document.createElement("a");
     a.href = url;
-    a.download = "Iniciar_Estudo_Linguas_Saulo.bat";
+    a.download = "Iniciar_Projeto_Linguas.bat";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -4170,7 +4170,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v44")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v45")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
