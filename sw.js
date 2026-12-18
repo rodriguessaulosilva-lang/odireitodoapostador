@@ -1,5 +1,5 @@
-// Service worker do Projeto Línguas do Saulo — cache para funcionar offline
-const CACHE = "linguas-v3";
+// Service worker do Projeto Línguas do Saulo v40 — atualização automática + modo offline completo
+const CACHE = "linguas-v40";
 const SHELL = [
   "./",
   "./index.html",
@@ -11,12 +11,25 @@ const SHELL = [
   "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js"
 ];
 
+const API_HOSTS = [
+  "supabase.co",
+  "generativelanguage.googleapis.com",
+  "translate.googleapis.com",
+  "api.dictionaryapi.dev",
+  "api.mymemory.translated.net"
+];
+
 self.addEventListener("install", (e) => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
-    await Promise.all(SHELL.map((u) => c.add(u).catch(() => null)));
-    self.skipWaiting();
+    await Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: "reload" })).catch(() => null)));
   })());
+});
+
+self.addEventListener("message", (e) => {
+  if (e.data && e.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (e) => {
@@ -28,20 +41,27 @@ self.addEventListener("activate", (e) => {
 });
 
 function isPageRequest(req) {
-  return req.mode === "navigate" || (req.destination === "document");
+  return req.mode === "navigate" || req.destination === "document";
+}
+
+function isApiRequest(url) {
+  return API_HOSTS.some((h) => url.indexOf(h) !== -1);
 }
 
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
+  if (isApiRequest(req.url)) return;
 
-  // PÁGINA: network-first — pega a versão mais nova quando há internet; cache só offline.
+  // PÁGINA: network-first sem cache HTTP obsoleto — sempre entrega a versão nova online e funciona offline
   if (isPageRequest(req)) {
     e.respondWith((async () => {
       try {
-        const res = await fetch(req);
-        const c = await caches.open(CACHE);
-        c.put("./index.html", res.clone()).catch(() => {});
+        const res = await fetch(req, { cache: "no-cache" });
+        if (res && res.ok) {
+          const c = await caches.open(CACHE);
+          c.put("./index.html", res.clone()).catch(() => {});
+        }
         return res;
       } catch (err) {
         const cached = (await caches.match(req)) || (await caches.match("./index.html"));
@@ -52,7 +72,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // DEMAIS RECURSOS: cache-first (rápido + offline)
+  // RECURSOS ESTÁTICOS (React, Babel, ícones, manifest): cache-first rápido + atualização em segundo plano
   e.respondWith((async () => {
     const cached = await caches.match(req);
     if (cached) return cached;
