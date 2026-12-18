@@ -1,5 +1,5 @@
-// Service worker do Projeto Línguas do Saulo v40 — atualização automática + modo offline completo
-const CACHE = "linguas-v40";
+// Service worker do Projeto Línguas do Saulo v41 — atualização automática + modo offline completo
+const CACHE = "linguas-v41";
 const SHELL = [
   "./",
   "./index.html",
@@ -53,7 +53,6 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET") return;
   if (isApiRequest(req.url)) return;
 
-  // PÁGINA: network-first sem cache HTTP obsoleto — sempre entrega a versão nova online e funciona offline
   if (isPageRequest(req)) {
     e.respondWith((async () => {
       try {
@@ -72,7 +71,6 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // RECURSOS ESTÁTICOS (React, Babel, ícones, manifest): cache-first rápido + atualização em segundo plano
   e.respondWith((async () => {
     const cached = await caches.match(req);
     if (cached) return cached;
