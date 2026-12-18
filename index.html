@@ -999,6 +999,35 @@ function App() {
   const [wrSummary, setWrSummary] = useState(null);
 
   const [swUpdateReady, setSwUpdateReady] = useState(false);
+
+  // v41: Modo Podcast / Mãos Livres
+  const [podSource, setPodSource] = useState("dialogues");
+  const [podOrder, setPodOrder] = useState("target_pt");
+  const [podPauseSec, setPodPauseSec] = useState(2.5);
+  const [podSpeed, setPodSpeed] = useState(0.95);
+  const [podRepeat2x, setPodRepeat2x] = useState(false);
+  const [podLoop, setPodLoop] = useState(true);
+  const [podQueue, setPodQueue] = useState([]);
+  const [podIdx, setPodIdx] = useState(0);
+  const [podPlaying, setPodPlaying] = useState(false);
+  const [podPhase, setPodPhase] = useState("idle");
+  const [podPlayedCount, setPodPlayedCount] = useState(0);
+  const [podSavedMsg, setPodSavedMsg] = useState("");
+  var _podStopRef = useRef(true);
+  var _podWakeRef = useRef(null);
+
+  // v41: Conversação Livre com IA (Texto + Microfone)
+  const [chatScene, setChatScene] = useState("daily");
+  const [chatLevel, setChatLevel] = useState("B1");
+  const [chatAutoSpeak, setChatAutoSpeak] = useState(true);
+  const [chatShowPt, setChatShowPt] = useState(true);
+  const [chatMsgs, setChatMsgs] = useState([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatMicOn, setChatMicOn] = useState(false);
+  const [chatErr, setChatErr] = useState("");
+  const [chatSavedMsg, setChatSavedMsg] = useState("");
+  var _chatRecRef = useRef(null);
   const [isOffline, setIsOffline] = useState(function(){
     return (typeof navigator !== "undefined" && navigator.onLine === false);
   });
@@ -2075,6 +2104,389 @@ function App() {
     startFlashcards("missed", pool);
   };
 
+  // === v41: Modo Podcast / Mãos Livres Helpers ===
+  var releaseWakeLock = function(){
+    try {
+      if(_podWakeRef.current){ _podWakeRef.current.release(); _podWakeRef.current = null; }
+    } catch(e){}
+  };
+  var requestWakeLock = function(){
+    try {
+      if(typeof navigator !== "undefined" && navigator.wakeLock && navigator.wakeLock.request){
+        navigator.wakeLock.request("screen").then(function(lk){ _podWakeRef.current = lk; }).catch(function(){});
+      }
+    } catch(e){}
+  };
+
+  var speakPtPromise = function(text, rate){
+    return new Promise(function(resolve){
+      if(typeof window==="undefined" || !window.speechSynthesis || !text){ resolve(); return; }
+      try {
+        window.speechSynthesis.cancel();
+        var u = new SpeechSynthesisUtterance(text);
+        var voices = window.speechSynthesis.getVoices() || [];
+        var ptV = voices.find(function(v){ return /pt[-_]br/i.test(v.lang||"") && /google|natural|neural|francisca|antonio/i.test(v.name||""); })
+          || voices.find(function(v){ return /pt[-_]br/i.test(v.lang||""); })
+          || voices.find(function(v){ return /^pt/i.test(v.lang||""); });
+        if(ptV){ u.voice = ptV; u.lang = ptV.lang; } else { u.lang = "pt-BR"; }
+        u.rate = rate || 1.0;
+        var done = false;
+        var fin = function(){ if(!done){ done = true; resolve(); } };
+        u.onend = fin;
+        u.onerror = fin;
+        setTimeout(fin, Math.max(4000, text.length * 130));
+        window.speechSynthesis.speak(u);
+      } catch(e){ resolve(); }
+    });
+  };
+
+  var podWaitMs = function(ms){
+    return new Promise(function(resolve){ setTimeout(resolve, ms); });
+  };
+
+  var buildPodcastQueue = function(src, targetLang){
+    var lg = targetLang || lang;
+    var items = [];
+    if(src === "polyglot"){
+      COMPARE_DB.forEach(function(r, i){
+        items.push({ id:"cmp_"+i, poly:true, pt:r.pt, en:r.en, it:r.it, fr:r.fr, es:r.es, tag:"4 Idiomas" });
+      });
+      return items;
+    }
+    if(src === "dialogues"){
+      (DIALOGUES_DB[lg] || []).forEach(function(d){
+        (d.lines || []).forEach(function(ln, idx){
+          items.push({ id:"pd_"+d.id+"_"+idx, text:ln.text, pt:ln.pt, sub:d.icon+" "+d.title+" ("+ln.name+")", word:ln.text });
+        });
+      });
+      return items;
+    }
+    var base = ((LD[lg]&&LD[lg].words)||[]).concat(customWords[lg]||[]);
+    var filtered = src === "review" ? base.filter(function(w){ return ((wordStatus[lg]||{})[w[0]]) === "review"; })
+      : src === "due" ? (lg === lang ? getDueWords() : base.filter(function(w){ return ((wordStatus[lg]||{})[w[0]]) === "review"; }))
+      : base.filter(function(w){ return w[3] && w[4]; });
+    if(!filtered.length) filtered = base.filter(function(w){ return w[3] && w[4]; });
+    if(!filtered.length) filtered = base.slice(0, 40);
+    filtered.slice(0, 80).forEach(function(w){
+      items.push({
+        id: "pw_"+w[0],
+        text: (w[3] && w[4]) ? w[3] : w[1],
+        pt: (w[3] && w[4]) ? w[4] : w[2],
+        sub: w[1] + " = " + w[2],
+        word: w[1]
+      });
+    });
+    return items;
+  };
+
+  var stopPodcast = function(){
+    _podStopRef.current = true;
+    setPodPlaying(false);
+    setPodPhase("idle");
+    releaseWakeLock();
+    try { if(typeof window!=="undefined" && window.speechSynthesis) window.speechSynthesis.cancel(); } catch(e){}
+  };
+
+  var runPodcastFrom = function(queueArr, startIndex){
+    var q = (queueArr && queueArr.length) ? queueArr : buildPodcastQueue(podSource, lang);
+    if(!q.length) return;
+    stopSeqAudio();
+    stopPronunciation();
+    _podStopRef.current = false;
+    setPodQueue(q);
+    setPodPlaying(true);
+    requestWakeLock();
+
+    var i = startIndex % q.length;
+    var playOne = function(){
+      if(_podStopRef.current) return;
+      if(i >= q.length){
+        if(podLoop){ i = 0; }
+        else { stopPodcast(); return; }
+      }
+      var cur = q[i];
+      setPodIdx(i);
+      var pauseMs = Math.round((podPauseSec || 2.5) * 1000);
+      var rate = podSpeed || 0.95;
+
+      var chain;
+      if(cur.poly){
+        setPodPhase("pt");
+        chain = speakPtPromise(cur.pt, 1.0).then(function(){
+          if(_podStopRef.current) return;
+          return podWaitMs(500);
+        });
+        ["en","it","fr","es"].forEach(function(lgCode){
+          chain = chain.then(function(){
+            if(_podStopRef.current) return;
+            setPodPhase("poly_"+lgCode);
+            var clean = String(cur[lgCode]||"").split("/")[0].replace(/\([^)]*\)/g,"").trim();
+            return speakUtterancePromise(clean, lgCode, rate, 1.0);
+          }).then(function(){
+            if(_podStopRef.current) return;
+            return podWaitMs(450);
+          });
+        });
+        chain = chain.then(function(){
+          if(_podStopRef.current) return;
+          setPodPhase("pause");
+          return podWaitMs(pauseMs);
+        });
+      } else if(podOrder === "pt_target"){
+        setPodPhase("pt");
+        chain = speakPtPromise(cur.pt, 1.0).then(function(){
+          if(_podStopRef.current) return;
+          setPodPhase("pause");
+          return podWaitMs(pauseMs);
+        }).then(function(){
+          if(_podStopRef.current) return;
+          setPodPhase("target");
+          return speakUtterancePromise(cur.text, lang, rate, 1.0);
+        }).then(function(){
+          if(_podStopRef.current || !podRepeat2x) return;
+          setPodPhase("target_slow");
+          return podWaitMs(400).then(function(){
+            if(_podStopRef.current) return;
+            return speakUtterancePromise(cur.text, lang, Math.max(0.68, rate * 0.78), 1.0);
+          });
+        }).then(function(){
+          if(_podStopRef.current) return;
+          return podWaitMs(700);
+        });
+      } else {
+        setPodPhase("target");
+        chain = speakUtterancePromise(cur.text, lang, rate, 1.0).then(function(){
+          if(_podStopRef.current || !podRepeat2x) return;
+          setPodPhase("target_slow");
+          return podWaitMs(400).then(function(){
+            if(_podStopRef.current) return;
+            return speakUtterancePromise(cur.text, lang, Math.max(0.68, rate * 0.78), 1.0);
+          });
+        }).then(function(){
+          if(_podStopRef.current) return;
+          setPodPhase("pause");
+          return podWaitMs(pauseMs);
+        }).then(function(){
+          if(_podStopRef.current) return;
+          setPodPhase("pt");
+          return speakPtPromise(cur.pt, 1.0);
+        }).then(function(){
+          if(_podStopRef.current) return;
+          return podWaitMs(700);
+        });
+      }
+
+      chain.then(function(){
+        if(_podStopRef.current) return;
+        setPodPlayedCount(function(c){ return c + 1; });
+        i++;
+        playOne();
+      });
+    };
+    playOne();
+  };
+
+  // === v41: Conversação Livre com IA (Texto + Voz) ===
+  var CHAT_SCENES = [
+    { id:"daily", icon:"\u2615", label:"Papo Livre", desc:"Conversa leve do dia a dia sobre rotina, planos e hobbies.",
+      openers:{
+        en:{ text:"Hey! Good to talk to you today. How's your week going so far?", pt:"Oi! Bom falar com você hoje. Como está indo sua semana até agora?" },
+        it:{ text:"Ciao! Che piacere sentirti oggi. Come sta andando la tua settimana?", pt:"Oi! Que prazer falar com você hoje. Como está indo a sua semana?" },
+        fr:{ text:"Salut ! Ravi de discuter avec toi aujourd'hui. Comment se passe ta semaine ?", pt:"Oi! Que bom conversar com você hoje. Como está indo a sua semana?" },
+        es:{ text:"¡Hola! Qué gusto hablar contigo hoy. ¿Cómo va tu semana hasta ahora?", pt:"Olá! Que prazer falar com você hoje. Como está indo sua semana até agora?" }
+      },
+      starters:{
+        en:["It's been busy, I'm working on a new project.","Pretty good! I've been studying languages every day.","A bit tiring, how about yours?"],
+        it:["Abbastanza impegnativa, sto lavorando a un nuovo progetto.","Molto bene! Studio italiano quasi ogni giorno.","Un po' stancante, e la tua?"],
+        fr:["Plutôt chargée, je travaille sur un nouveau projet.","Très bien ! Je pratique le français un peu chaque jour.","Un peu fatigante, et toi ?"],
+        es:["Bastante ocupada, estoy trabajando en un proyecto nuevo.","¡Muy bien! Estoy practicando español todos los días.","Un poco cansada, ¿y la tuya?"]
+      }
+    },
+    { id:"travel", icon:"\u2708\uFE0F", label:"Viagem & Aeroporto", desc:"Passagens, conexões, imigração e deslocamento.",
+      openers:{
+        en:{ text:"Welcome! Are you traveling for business or vacation today?", pt:"Bem-vindo! Você está viajando a trabalho ou de férias hoje?" },
+        it:{ text:"Benvenuto! Viaggia per lavoro o per vacanza oggi?", pt:"Bem-vindo! O senhor viaja a trabalho ou a lazer hoje?" },
+        fr:{ text:"Bienvenue ! Vous voyagez pour affaires ou pour le plaisir ?", pt:"Bem-vindo! Você viaja a negócios ou a passeio?" },
+        es:{ text:"¡Bienvenido! ¿Viaja por negocios o por vacaciones hoy?", pt:"Bem-vindo! Você viaja a negócios ou de férias hoje?" }
+      },
+      starters:{
+        en:["I'm traveling on vacation for ten days.","Business trip — I have meetings until Friday.","Could you tell me where gate B12 is?"],
+        it:["Sono in vacanza per dieci giorni.","Viaggio di lavoro, ho delle riunioni fino a venerdì.","Mi può dire da quale binario parte il treno?"],
+        fr:["Je suis en vacances pour une semaine.","Voyage d'affaires, j'ai des réunions jusqu'à vendredi.","Pourriez-vous m'indiquer la porte d'embarquement ?"],
+        es:["Viajo de vacaciones por diez días.","Viaje de trabajo, tengo reuniones hasta el viernes.","¿Me puede indicar dónde está la puerta de embarque?"]
+      }
+    },
+    { id:"food", icon:"\u{1F37D}\uFE0F", label:"Restaurante & Caf\u00E9", desc:"Fazer pedidos, pedir recomendações e fechar a conta.",
+      openers:{
+        en:{ text:"Good evening! Welcome to our restaurant. Would you like to start with something to drink?", pt:"Boa noite! Bem-vindo ao nosso restaurante. Gostaria de começar com algo para beber?" },
+        it:{ text:"Buonasera e benvenuto! Vuole cominciare con qualcosa da bere?", pt:"Boa noite e bem-vindo! Quer começar com algo para beber?" },
+        fr:{ text:"Bonsoir et bienvenue ! Souhaitez-vous commencer par une boisson ?", pt:"Boa noite e bem-vindo! Gostaria de começar com uma bebida?" },
+        es:{ text:"¡Buenas noches y bienvenido! ¿Desea empezar con algo para beber?", pt:"Boa noite e bem-vindo! Deseja começar com algo para beber?" }
+      },
+      starters:{
+        en:["Just sparkling water for now. What do you recommend?","I'd like a glass of red wine and the menu, please.","Do you have any local specialties tonight?"],
+        it:["Solo acqua naturale per ora. Che cosa ci consiglia?","Vorrei un calice di vino rosso e il menù.","Qual è il piatto tipico di stasera?"],
+        fr:["Une carafe d'eau pour commencer. Que me conseillez-vous ?","Je voudrais un verre de vin rouge, s'il vous plaît.","Quel est le plat du jour ce soir ?"],
+        es:["Solo agua con gas por ahora. ¿Qué nos recomienda?","Me gustaría una copa de vino tinto y la carta.","¿Cuál es la especialidad de la casa hoy?"]
+      }
+    },
+    { id:"work", icon:"\u{1F4BC}", label:"Reuni\u00E3o & Neg\u00F3cios", desc:"Prazos, clientes, contratos e alinhamentos profissionais.",
+      openers:{
+        en:{ text:"Hi Saulo, thanks for joining the meeting. Could you give me a quick update on your part of the project?", pt:"Oi Saulo, obrigado por entrar na reunião. Pode me dar uma atualização rápida sobre sua parte do projeto?" },
+        it:{ text:"Ciao Saulo, grazie per esserti collegato. Puoi darmi un rapido aggiornamento sul progetto?", pt:"Oi Saulo, obrigado por se conectar. Pode me dar uma atualização rápida sobre o projeto?" },
+        fr:{ text:"Bonjour Saulo, merci d'être là. Peux-tu me faire un petit point sur l'avancement du dossier ?", pt:"Bom dia Saulo, obrigado por participar. Pode me passar um resumo rápido do andamento do caso?" },
+        es:{ text:"Hola Saulo, gracias por conectarte. ¿Me puedes dar una actualización rápida del proyecto?", pt:"Oi Saulo, obrigado por se conectar. Pode me dar uma atualização rápida do projeto?" }
+      },
+      starters:{
+        en:["We're on track and the draft will be ready tomorrow.","I finished the review, I just need one confirmation.","Can we move the deadline to next Monday?"],
+        it:["Siamo nei tempi e la bozza sarà pronta domani.","Ho finito la revisione, manca solo una conferma.","Possiamo spostare la scadenza a lunedì?"],
+        fr:["Nous sommes dans les temps, le projet sera prêt demain.","J'ai fini l'analyse, il manque juste une confirmation.","Pouvons-nous décaler la date limite à lundi ?"],
+        es:["Vamos bien de tiempo y el borrador estará mañana.","Ya terminé la revisión, solo falta una confirmación.","¿Podemos mover el plazo para el lunes?"]
+      }
+    },
+    { id:"formal", icon:"\u2696\uFE0F", label:"Entrevista & Formal", desc:"Apresentação pessoal, argumentação e vocabulário formal.",
+      openers:{
+        en:{ text:"Pleasure meeting you! Could you tell me a bit about your professional background and what brings you here?", pt:"Prazer em conhecê-lo! Poderia me contar um pouco sobre sua trajetória profissional e o que o traz aqui?" },
+        it:{ text:"Piacere di conoscerla! Mi può raccontare brevemente la sua esperienza professionale?", pt:"Prazer em conhecê-lo! Pode me contar brevemente sobre sua experiência profissional?" },
+        fr:{ text:"Enchanté de vous rencontrer ! Pouvez-vous me présenter brièvement votre parcours professionnel ?", pt:"Prazer em conhecê-lo! Pode me apresentar brevemente sua trajetória profissional?" },
+        es:{ text:"¡Mucho gusto! ¿Podría contarme brevemente sobre su experiencia profesional y sus objetivos?", pt:"Muito prazer! Poderia me contar brevemente sobre sua experiência profissional e seus objetivos?" }
+      },
+      starters:{
+        en:["I'm a lawyer from Brazil focusing on civil and consumer law.","I'm working to reach fluency across four languages.","I enjoy solving complex problems for clients."],
+        it:["Sono un avvocato brasiliano e lavoro nel diritto civile.","Sto studiando per parlare fluentemente quattro lingue.","Mi piace analizzare casi complessi e aiutare i clienti."],
+        fr:["Je suis avocat au Brésil, spécialisé en droit civil.","Je travaille pour parler couramment quatre langues.","J'aime résoudre des dossiers complexes pour mes clients."],
+        es:["Soy abogado en Brasil y trabajo en derecho civil y del consumidor.","Estoy estudiando para hablar cuatro idiomas con fluidez.","Me gusta resolver casos complejos para mis clientes."]
+      }
+    }
+  ];
+
+  var getSceneObj = function(scId){
+    return CHAT_SCENES.find(function(s){ return s.id === scId; }) || CHAT_SCENES[0];
+  };
+
+  var startNewChat = function(sceneOverride, targetLang){
+    var sc = getSceneObj(sceneOverride || chatScene);
+    var lg = targetLang || lang;
+    var op = (sc.openers && sc.openers[lg]) || sc.openers.en;
+    setChatMsgs([{ role:"ai", text:op.text, pt:op.pt, correction:"", tip:"" }]);
+    setChatErr("");
+    setChatSavedMsg("");
+    if(chatAutoSpeak) speakInLang(op.text, "chat_init", lg, false);
+  };
+
+  var stopChatMic = function(){
+    if(_chatRecRef.current){
+      try { _chatRecRef.current.abort(); } catch(e){}
+      _chatRecRef.current = null;
+    }
+    setChatMicOn(false);
+  };
+
+  var toggleChatMic = function(){
+    setChatErr("");
+    if(chatMicOn){ stopChatMic(); return; }
+    stopPodcast();
+    stopSeqAudio();
+    var SR = (typeof window !== "undefined") && (window.SpeechRecognition || window.webkitSpeechRecognition);
+    if(!SR){
+      setChatErr("Microfone nativo não disponível neste navegador. Use Chrome/Edge ou digite sua mensagem.");
+      return;
+    }
+    try {
+      var rec = new SR();
+      rec.lang = TTS_LANGS[lang] || "en-US";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      _chatRecRef.current = rec;
+      setChatMicOn(true);
+      rec.onresult = function(ev){
+        var txt = (ev.results && ev.results[0] && ev.results[0][0]) ? ev.results[0][0].transcript : "";
+        setChatMicOn(false);
+        _chatRecRef.current = null;
+        if(txt && txt.trim()) sendChatMessage(txt.trim());
+      };
+      rec.onerror = function(ev){
+        if(ev && ev.error !== "aborted") setChatErr("Erro no microfone (" + (ev.error||"falha") + "). Tente novamente.");
+        setChatMicOn(false);
+        _chatRecRef.current = null;
+      };
+      rec.onend = function(){ setChatMicOn(false); _chatRecRef.current = null; };
+      rec.start();
+    } catch(e){
+      setChatErr("Não foi possível iniciar o microfone.");
+      setChatMicOn(false);
+    }
+  };
+
+  var sendChatMessage = function(overrideText, seedMsgs){
+    var txt = String(overrideText !== undefined ? overrideText : chatInput).trim();
+    if(!txt || chatLoading) return;
+    setChatInput("");
+    setChatErr("");
+    var sc = getSceneObj(chatScene);
+    var langLabel = (LANG_META[lang] && LANG_META[lang].label) ? LANG_META[lang].label : lang;
+    var baseMsgs = Array.isArray(seedMsgs) ? seedMsgs : chatMsgs;
+    var nextMsgs = baseMsgs.concat([{ role:"user", text:txt }]);
+    setChatMsgs(nextMsgs);
+    setChatLoading(true);
+
+    var activeKey = String(geminiKey||"").trim();
+    if(activeKey){
+      var histStr = nextMsgs.slice(-10).map(function(m){
+        return (m.role==="user" ? "Aluno: " : "Tutor: ") + m.text;
+      }).join("\n");
+      var prompt = "Você é um parceiro nativo e tutor de " + langLabel + " conversando com um aluno brasileiro no nível " + chatLevel + ".\n" +
+        "Cenário: " + sc.label + " (" + sc.desc + ").\n" +
+        "Histórico:\n" + histStr + "\n\n" +
+        "Responda APENAS com JSON válido (sem markdown) neste formato:\n" +
+        "{\"reply\":\"sua resposta natural em " + langLabel + " (1 a 3 frases curtas, terminando com uma pergunta para manter o papo)\",\"pt\":\"tradução natural da sua resposta em português\",\"correction\":\"se a última frase do aluno teve erro de gramática/vocabulário/ortografia, explique em 1 frase curta em português dando a forma natural; se esteve correta, deixe string vazia\",\"tip\":\"sugestão curta (até 8 palavras) em " + langLabel + " de como o aluno pode responder\"}";
+      callGeminiApi(prompt, activeKey).then(function(res){
+        var raw = String(res.text||"").trim().replace(/^```json\s*/i,"").replace(/^```\s*/i,"").replace(/\s*```$/i,"").trim();
+        var m = raw.match(/\{[\s\S]*\}/);
+        var aiMsg = { role:"ai", text:raw, pt:"", correction:"", tip:"" };
+        if(m){
+          try {
+            var j = JSON.parse(m[0]);
+            aiMsg = {
+              role:"ai",
+              text: String(j.reply || raw),
+              pt: String(j.pt || ""),
+              correction: String(j.correction || ""),
+              tip: String(j.tip || "")
+            };
+          } catch(e){}
+        }
+        setChatMsgs(function(prev){ return prev.concat([aiMsg]); });
+        setChatLoading(false);
+        if(chatAutoSpeak && aiMsg.text) speakInLang(aiMsg.text, "chat_ai_" + Date.now(), lang, false);
+      }).catch(function(err){
+        setChatErr("Não foi possível falar com o Gemini (" + (err&&err.message?err.message.slice(0,90):"erro") + "). Verifique sua chave em ✨ Tutor IA → ⚙️ Chave Gemini.");
+        setChatLoading(false);
+      });
+    } else {
+      // Zero-key guided mode: translate user's input via fast GTX and invite free Gemini key
+      callFastFreeLookup(txt, lang, "toPt").then(function(r){
+        var aiMsg = {
+          role:"ai",
+          text: (r && r.translation && r.translation !== "—")
+            ? ("Entendi! Em português sua frase significa: \"" + r.translation + "\".")
+            : "Mensagem registrada!",
+          pt: "Para respostas reais em tempo real e correção gramatical automática, cole sua chave gratuita do Google AI Studio em ✨ Tutor IA → ⚙️ Chave Gemini.",
+          correction: "",
+          tip: "",
+          needKey: true
+        };
+        setChatMsgs(function(prev){ return prev.concat([aiMsg]); });
+        setChatLoading(false);
+      }).catch(function(){
+        setChatMsgs(function(prev){
+          return prev.concat([{ role:"ai", text:"Para conversar livremente com correção automática, ative sua chave gratuita do Gemini em ⚙️ Chave Gemini.", pt:"", needKey:true }]);
+        });
+        setChatLoading(false);
+      });
+    }
+  };
+
   // === Text-to-Speech (Voz distinta por idioma) ===
   var TTS_LANGS = {en:"en-US",it:"it-IT",fr:"fr-FR",es:"es-ES"};
   var VOICE_DEFAULTS = {
@@ -2849,7 +3261,7 @@ function App() {
   var langNotes = Object.keys(notes).length;
   var learnedCount = W.filter(function(w){return getStatus(w[0])==="learned";}).length;
   var reviewCount = W.filter(function(w){return getStatus(w[0])==="review";}).length;
-  var changeLang = function(l) { stopSeqAudio(); stopPronunciation(); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
+  var changeLang = function(l) { stopSeqAudio(); stopPronunciation(); stopPodcast(); stopChatMic(); setPodQueue([]); setChatMsgs([]); setWrDeck([]); setWrSummary(null); setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setDlgSelected(null); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); var nt = (LD[l]&&LD[l].phrases) ? Object.keys(LD[l].phrases)[0] : ""; if(nt) setTense(nt); };
 
   var HOMO = hasHomo?LD[lang].homo:[];
   var PHRASES = hasPhrases?LD[lang].phrases:{};
@@ -2858,6 +3270,8 @@ function App() {
   var tabs = [
     ["vocab","\u{1F4DA} Vocab"],
     ["dialogues","\u{1F3AD} Di\u00E1logos"],
+    ["chat","\u{1F4AC} Chat IA"],
+    ["podcast","\u{1F3A7} Podcast"],
     ["compare","\u{1F30D} 4 Idiomas"]
   ];
   if(hasPhrases) tabs.push(["phrases","\u{1F4AC} Verbos"]);
@@ -2885,7 +3299,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v40")),
+            h("div",{className:"app-title",style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v41")),
             h("div",{className:"header-sub",style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:5,alignItems:"center"}},
@@ -2899,7 +3313,7 @@ function App() {
           Object.entries(LANG_META).map(function(e){var k=e[0],v=e[1];return h("button",{key:k,onClick:function(){changeLang(k)},style:{padding:"5px 12px",borderRadius:8,border:lang===k?"2px solid "+T.accentLt:"1px solid "+T.border,cursor:"pointer",fontSize:12,fontWeight:700,background:lang===k?T.card:T.bg,color:lang===k?T.accentLt:T.textMuted,transition:"all .15s"}},v.flag+" "+v.name+" ("+LD[k].words.length+")");})
         ),
         h("div",{className:"scroll-bar"},
-          tabs.map(function(t){return h("button",{key:t[0],onClick:function(){stopSeqAudio();setTab(t[0]);},style:btn(tab===t[0])},t[1]);})
+          tabs.map(function(t){return h("button",{key:t[0],onClick:function(){stopSeqAudio();stopPronunciation();stopPodcast();stopChatMic();setTab(t[0]);},style:btn(tab===t[0])},t[1]);})
         )
       )
     ),
@@ -2920,7 +3334,7 @@ function App() {
           var streakNow = getStreak();
           var mFlashDone = todayActs.some(function(a){ return a.type === "flashcards"; }) || (dueCount === 0 && reviewCount === 0);
           var mQuizDone = todayActs.some(function(a){ return a.type === "quiz" || a.type === "writing"; });
-          var mAudioDone = todayActs.some(function(a){ return a.type === "dialogue" || a.type === "listen"; });
+          var mAudioDone = todayActs.some(function(a){ return a.type === "dialogue" || a.type === "listen" || a.type === "podcast" || a.type === "chat"; });
           var doneCount = (mFlashDone?1:0) + (mQuizDone?1:0) + (mAudioDone?1:0);
           var pct = Math.round((doneCount/3)*100);
           var dlgsForLang = DIALOGUES_DB[lang] || [];
@@ -4286,6 +4700,232 @@ function App() {
         );
       })(),
 
+      tab==="podcast"&&(function(){
+        var q = podQueue.length ? podQueue : buildPodcastQueue(podSource, lang);
+        var safeI = q.length ? (podIdx % q.length) : 0;
+        var cur = q[safeI] || null;
+        var phaseLabel = podPhase==="target" ? ("\u{1F50A} Ouvindo em "+LANG_META[lang].label)
+          : podPhase==="target_slow" ? ("\u{1F422} Repetindo devagar em "+LANG_META[lang].label)
+          : podPhase==="pause" ? "\u{1F5E3}\uFE0F Sua vez \u2014 repita em voz alta!"
+          : podPhase==="pt" ? "\u{1F1E7}\u{1F1F7} Tradu\u00E7\u00E3o em Portugu\u00EAs"
+          : podPhase.indexOf("poly_")===0 ? ("\u{1F50A} "+LANG_META[podPhase.slice(5)].flag+" "+LANG_META[podPhase.slice(5)].label)
+          : "\u23F8\uFE0F Pronto para tocar (m\u00E3os livres)";
+        var phaseColor = podPhase==="pause" ? "#FBBF24" : podPhase==="pt" ? "#4ADE80" : podPhase==="idle" ? T.textSec : "#60A5FA";
+        return h("div",{style:{maxWidth:680,margin:"0 auto"}},
+          h("div",{style:{textAlign:"center",marginBottom:12}},
+            h("h2",{style:{margin:"0 0 4px",fontSize:18,fontWeight:800,color:T.accentLt}},"\u{1F3A7} Modo Podcast / M\u00E3os Livres ("+LANG_META[lang].flag+" "+LANG_META[lang].label+")"),
+            h("div",{style:{fontSize:12,color:T.textSec}},"Ideal para dirigir, caminhar ou treinar sem olhar para a tela \u2014 toca em sequ\u00EAncia com pausa para voc\u00EA repetir em voz alta.")
+          ),
+          podSavedMsg&&h("div",{style:{textAlign:"center",fontSize:12,fontWeight:700,color:"#4ADE80",marginBottom:10}},podSavedMsg),
+
+          // Source pills
+          h("div",{style:{background:T.card,border:"1px solid "+T.border,borderRadius:14,padding:14,marginBottom:12}},
+            h("div",{style:{fontSize:11,fontWeight:700,color:T.textMuted,marginBottom:6}},"FONTE DO \u00C1UDIO:"),
+            h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}},
+              [
+                ["dialogues","\u{1F3AD} Frases dos Di\u00E1logos"],
+                ["review","\u{1F504} Em Revis\u00E3o"],
+                ["due","\u23F0 Vencidas Hoje"],
+                ["vocab","\u{1F4DA} Vocabul\u00E1rio Geral"],
+                ["polyglot","\u{1F30D} 4 Idiomas (Poliglota)"]
+              ].map(function(s){
+                var on = podSource === s[0];
+                return h("button",{key:s[0],onClick:function(){
+                  stopPodcast();
+                  setPodSource(s[0]);
+                  setPodQueue(buildPodcastQueue(s[0], lang));
+                  setPodIdx(0);
+                },style:{padding:"6px 11px",borderRadius:10,border:"1px solid "+(on?T.accentLt:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textSec,cursor:"pointer",fontSize:11,fontWeight:on?700:500}},s[1]);
+              })
+            ),
+            h("div",{style:{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center",fontSize:11,color:T.textSec}},
+              podSource!=="polyglot"&&h("div",{style:{display:"flex",gap:4,alignItems:"center"}},
+                h("span",null,"Ordem:"),
+                [["target_pt",LANG_META[lang].flag+" \u2192 PT"],["pt_target","PT \u2192 "+LANG_META[lang].flag]].map(function(o){
+                  var on = podOrder === o[0];
+                  return h("button",{key:o[0],onClick:function(){stopPodcast();setPodOrder(o[0]);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:on?700:400}},o[1]);
+                })
+              ),
+              h("div",{style:{display:"flex",gap:4,alignItems:"center"}},
+                h("span",null,"Pausa:"),
+                [1.5,2.5,4].map(function(sec){
+                  var on = podPauseSec === sec;
+                  return h("button",{key:sec,onClick:function(){setPodPauseSec(sec);},style:{padding:"3px 7px",borderRadius:6,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:on?700:400}},sec+"s");
+                })
+              ),
+              h("div",{style:{display:"flex",gap:4,alignItems:"center"}},
+                h("span",null,"Veloc:"),
+                [0.75,0.95,1.1].map(function(sp){
+                  var on = podSpeed === sp;
+                  return h("button",{key:sp,onClick:function(){setPodSpeed(sp);},style:{padding:"3px 7px",borderRadius:6,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:on?700:400}},sp+"x");
+                })
+              ),
+              podSource!=="polyglot"&&h("button",{onClick:function(){setPodRepeat2x(!podRepeat2x);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+(podRepeat2x?"#F59E0B":T.border),background:podRepeat2x?"rgba(245,158,11,0.16)":T.bg,color:podRepeat2x?"#FBBF24":T.textMuted,cursor:"pointer",fontSize:10,fontWeight:podRepeat2x?700:400}},"\u{1F501} 2x (normal+lento)"),
+              h("button",{onClick:function(){setPodLoop(!podLoop);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+(podLoop?"#22C55E":T.border),background:podLoop?"rgba(34,197,94,0.16)":T.bg,color:podLoop?"#4ADE80":T.textMuted,cursor:"pointer",fontSize:10,fontWeight:podLoop?700:400}},"\u267E\uFE0F Loop"),
+              h("button",{onClick:function(){
+                stopPodcast();
+                var sh = q.slice().sort(function(){return Math.random()-0.5;});
+                setPodQueue(sh);
+                setPodIdx(0);
+              },style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:10}},"\u{1F500} Embaralhar")
+            )
+          ),
+
+          // Big Hands-Free Now Playing Card
+          cur&&h("div",{style:{background:T.card,border:"2px solid "+(podPlaying?phaseColor:T.border),borderRadius:18,padding:22,textAlign:"center",boxShadow:"0 8px 28px rgba(0,0,0,0.25)"}},
+            h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,fontSize:11,color:T.textMuted}},
+              h("span",{style:{padding:"3px 10px",borderRadius:12,background:phaseColor+"22",color:phaseColor,fontWeight:800}},phaseLabel),
+              h("span",null,"Faixa "+(safeI+1)+" / "+q.length+(podPlayedCount>0?" \u00B7 "+podPlayedCount+" ouvidas":""))
+            ),
+
+            cur.poly ? h("div",{style:{textAlign:"left",background:T.bg,borderRadius:12,padding:14,marginBottom:16}},
+              h("div",{style:{fontSize:14,fontWeight:800,color:"#4ADE80",marginBottom:8}},"\u{1F1E7}\u{1F1F7} "+cur.pt),
+              ["en","it","fr","es"].map(function(lgc){
+                var active = podPhase === "poly_"+lgc;
+                return h("div",{key:lgc,style:{padding:"6px 8px",borderRadius:8,marginBottom:4,background:active?"rgba(59,130,246,0.2)":"transparent",fontSize:14,fontWeight:active?800:600,color:active?T.accentLt:T.text}},LANG_META[lgc].flag+" "+cur[lgc]);
+              })
+            ) : h("div",{style:{padding:"14px 10px",marginBottom:14}},
+              h("div",{style:{fontSize:22,fontWeight:800,color:T.text,lineHeight:1.4,marginBottom:10}},cur.text),
+              h("div",{style:{fontSize:15,fontWeight:600,color:"#4ADE80",marginBottom:8}},"\u{1F1E7}\u{1F1F7} "+cur.pt),
+              cur.sub&&h("div",{style:{fontSize:11,color:T.textMuted}},cur.sub)
+            ),
+
+            // Giant Hands-Free Transport Controls
+            h("div",{style:{display:"flex",justifyContent:"center",alignItems:"center",gap:12,marginBottom:14}},
+              h("button",{onClick:function(){
+                var prevI = (safeI - 1 + q.length) % q.length;
+                if(podPlaying) runPodcastFrom(q, prevI);
+                else setPodIdx(prevI);
+              },style:{padding:"14px 18px",borderRadius:14,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:18,fontWeight:700}},"\u23EE\uFE0F"),
+              podPlaying
+                ? h("button",{onClick:stopPodcast,style:{padding:"16px 34px",borderRadius:16,border:"none",background:"linear-gradient(135deg,#EF4444,#DC2626)",color:"#fff",cursor:"pointer",fontSize:16,fontWeight:800,boxShadow:"0 4px 16px rgba(239,68,68,0.4)"}},"\u23F8\uFE0F Pausar")
+                : h("button",{onClick:function(){runPodcastFrom(q, safeI);},style:{padding:"16px 34px",borderRadius:16,border:"none",background:"linear-gradient(135deg,#22C55E,#16A34A)",color:"#fff",cursor:"pointer",fontSize:16,fontWeight:800,boxShadow:"0 4px 16px rgba(34,197,94,0.4)"}},"\u25B6\uFE0F Tocar Podcast"),
+              h("button",{onClick:function(){
+                var nextI = (safeI + 1) % q.length;
+                if(podPlaying) runPodcastFrom(q, nextI);
+                else setPodIdx(nextI);
+              },style:{padding:"14px 18px",borderRadius:14,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:18,fontWeight:700}},"\u23ED\uFE0F")
+            ),
+
+            h("div",{style:{display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
+              !cur.poly&&h("button",{onClick:function(){openAiModal(cur.word||cur.text,"toPt");},style:{padding:"7px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2728 Explicar"),
+              podPlayedCount>0&&h("button",{onClick:function(){
+                saveActivitySession({ type:"podcast", mode:"M\u00E3os Livres ("+podPlayedCount+" faixas)", total:podPlayedCount, correct:podPlayedCount, pct:100, missed:[] });
+                setPodPlayedCount(0);
+                setPodSavedMsg("\u2705 Sess\u00E3o de Podcast salva em Progresso e na Miss\u00E3o de Hoje!");
+                setTimeout(function(){setPodSavedMsg("");},3500);
+              },style:{padding:"7px 14px",borderRadius:8,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F4BE} Salvar Sess\u00E3o ("+podPlayedCount+" ouvidas)")
+            )
+          )
+        );
+      })(),
+
+      tab==="chat"&&(function(){
+        var sc = getSceneObj(chatScene);
+        var starters = (sc.starters && sc.starters[lang]) || sc.starters.en;
+        var userTurns = chatMsgs.filter(function(m){ return m.role==="user"; }).length;
+        return h("div",{style:{maxWidth:760,margin:"0 auto"}},
+          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8,marginBottom:10}},
+            h("div",null,
+              h("h2",{style:{margin:0,fontSize:18,fontWeight:800,color:T.accentLt}},"\u{1F4AC} Conversa\u00E7\u00E3o Livre IA ("+LANG_META[lang].flag+" "+LANG_META[lang].label+")"),
+              h("div",{style:{fontSize:12,color:T.textSec}},"Converse livremente por texto ou microfone com corre\u00E7\u00E3o discreta em portugu\u00EAs e \u00E1udio nativo.")
+            ),
+            !geminiKey&&h("button",{onClick:function(){setShowAiModal(true);setAiShowKey(true);},style:{padding:"6px 12px",borderRadius:8,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2699\uFE0F Ativar Gemini Gr\u00E1tis")
+          ),
+
+          // Scenario & Level bar
+          h("div",{style:{background:T.card,border:"1px solid "+T.border,borderRadius:12,padding:12,marginBottom:12}},
+            h("div",{style:{display:"flex",gap:5,flexWrap:"wrap",marginBottom:8}},
+              CHAT_SCENES.map(function(s){
+                var on = chatScene === s.id;
+                return h("button",{key:s.id,onClick:function(){setChatScene(s.id);startNewChat(s.id, lang);},style:{padding:"5px 10px",borderRadius:10,border:"1px solid "+(on?"#8B5CF6":T.border),background:on?"rgba(139,92,246,0.2)":T.bg,color:on?T.text:T.textSec,cursor:"pointer",fontSize:11,fontWeight:on?700:500}},s.icon+" "+s.label);
+              })
+            ),
+            h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:6,fontSize:11}},
+              h("div",{style:{display:"flex",gap:5,alignItems:"center",flexWrap:"wrap"}},
+                h("span",{style:{color:T.textMuted}},"N\u00EDvel:"),
+                ["A2","B1","B2"].map(function(lv){
+                  var on = chatLevel === lv;
+                  return h("button",{key:lv,onClick:function(){setChatLevel(lv);},style:{padding:"3px 9px",borderRadius:6,border:"1px solid "+(on?T.accentLt:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:10,fontWeight:700}},lv);
+                }),
+                h("button",{onClick:function(){setChatAutoSpeak(!chatAutoSpeak);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+(chatAutoSpeak?"#22C55E":T.border),background:chatAutoSpeak?"rgba(34,197,94,0.14)":T.bg,color:chatAutoSpeak?"#4ADE80":T.textMuted,cursor:"pointer",fontSize:10,fontWeight:600}},chatAutoSpeak?"\u{1F50A} Auto-falar ON":"\u{1F507} Auto-falar OFF"),
+                h("button",{onClick:function(){setChatShowPt(!chatShowPt);},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:10}},chatShowPt?"\u{1F441}\uFE0F Ocultar PT":"\u{1F441}\uFE0F Mostrar PT")
+              ),
+              h("div",{style:{display:"flex",gap:6}},
+                userTurns>0&&h("button",{onClick:function(){
+                  saveActivitySession({ type:"chat", mode:sc.label+" ("+chatLevel+")", total:userTurns, correct:userTurns, pct:100, missed:[] });
+                  setChatSavedMsg("\u2705 Conversa salva no Progresso e na Miss\u00E3o de Hoje!");
+                  setTimeout(function(){setChatSavedMsg("");},3500);
+                },style:{padding:"4px 10px",borderRadius:8,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F4BE} Salvar ("+userTurns+")"),
+                h("button",{onClick:function(){startNewChat(chatScene, lang);},style:{padding:"4px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:11}},"\u{1F504} Nova Conversa")
+              )
+            )
+          ),
+
+          chatSavedMsg&&h("div",{style:{textAlign:"center",fontSize:12,fontWeight:700,color:"#4ADE80",marginBottom:8}},chatSavedMsg),
+          chatErr&&h("div",{style:{background:"rgba(239,68,68,0.12)",border:"1px solid rgba(239,68,68,0.4)",borderRadius:10,padding:"8px 12px",marginBottom:10,fontSize:12,color:"#FCA5A5"}},chatErr),
+
+          // Chat Window
+          h("div",{style:{background:T.card,border:"1px solid "+T.border,borderRadius:14,padding:14,minHeight:260,maxHeight:"52vh",overflowY:"auto",marginBottom:10,display:"flex",flexDirection:"column",gap:10}},
+            chatMsgs.length===0 ? h("div",{style:{textAlign:"center",padding:"24px 10px"}},
+              h("div",{style:{fontSize:30,marginBottom:6}},sc.icon),
+              h("div",{style:{fontSize:15,fontWeight:800,color:T.text,marginBottom:4}},sc.label+" \u00B7 "+LANG_META[lang].label+" ("+chatLevel+")"),
+              h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},sc.desc),
+              h("button",{onClick:function(){startNewChat(chatScene, lang);},style:{padding:"10px 22px",borderRadius:10,border:"none",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u25B6\uFE0F Iniciar Conversa")
+            ) : chatMsgs.map(function(m, mi){
+              var isUser = m.role === "user";
+              var tokens = String(m.text||"").split(/(\s+)/);
+              return h("div",{key:mi,style:{alignSelf:isUser?"flex-end":"flex-start",maxWidth:"88%"}},
+                h("div",{style:{background:isUser?"linear-gradient(135deg,#2563EB,#4F46E5)":T.bg,border:"1px solid "+(isUser?"transparent":T.border),borderRadius:14,padding:"10px 13px",color:isUser?"#fff":T.text}},
+                  h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:4}},
+                    h("span",{style:{fontSize:10,fontWeight:800,opacity:0.8}},isUser?"Voc\u00EA":"\u2728 Tutor "+LANG_META[lang].label),
+                    !isUser&&h("button",{onClick:function(){speakInLang(m.text,"ch_"+mi,lang,false);},title:"Ouvir resposta",style:{padding:"2px 6px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:10}},"\u{1F50A}")
+                  ),
+                  h("div",{style:{fontSize:14,fontWeight:600,lineHeight:1.5}},
+                    isUser ? m.text : tokens.map(function(tok, ti){
+                      var clean = tok.replace(/^[^a-zA-Z\u00C0-\u017F']+|[^a-zA-Z\u00C0-\u017F']+$/g,"");
+                      if(!clean) return tok;
+                      return h("span",{key:ti,className:"dlg-word",onClick:function(){openAiModal(clean,"toPt");},title:"Consultar \""+clean+"\" no Tutor IA"},tok);
+                    })
+                  ),
+                  !isUser&&chatShowPt&&m.pt&&h("div",{style:{fontSize:11,color:T.textSec,marginTop:5,paddingTop:5,borderTop:"1px dashed "+T.borderDk}},"\u{1F1E7}\u{1F1F7} "+m.pt),
+                  !isUser&&m.correction&&h("div",{style:{marginTop:6,padding:"6px 9px",borderRadius:8,background:"rgba(245,158,11,0.14)",border:"1px solid rgba(245,158,11,0.4)",fontSize:11,color:"#FCD34D"}},h("strong",null,"\u{1F4A1} Ajuste natural: "),m.correction),
+                  !isUser&&m.tip&&h("div",{style:{marginTop:5,fontSize:11,color:"#93C5FD"}},"\u{1F4AC} Ideia de resposta: ",h("button",{onClick:function(){setChatInput(m.tip);},style:{background:"none",border:"none",color:"#C4B5FD",textDecoration:"underline",cursor:"pointer",fontSize:11,padding:0,fontWeight:600}},m.tip)),
+                  !isUser&&m.needKey&&h("button",{onClick:function(){setShowAiModal(true);setAiShowKey(true);},style:{marginTop:8,padding:"5px 10px",borderRadius:8,border:"none",background:"#6366F1",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2699\uFE0F Colar chave gratuita do Gemini")
+                )
+              );
+            }),
+            chatLoading&&h("div",{style:{alignSelf:"flex-start",padding:"8px 12px",borderRadius:12,background:T.bg,fontSize:12,color:T.textSec}},"\u2728 Tutor pensando...")
+          ),
+
+          // Quick starter chips when conversation just began
+          chatMsgs.length<=1&&h("div",{style:{display:"flex",gap:6,flexWrap:"wrap",marginBottom:10}},
+            h("span",{style:{fontSize:10,color:T.textMuted,alignSelf:"center"}},"Sugest\u00F5es:"),
+            starters.map(function(st, si){
+              return h("button",{key:si,onClick:function(){
+                if(chatMsgs.length===0){
+                  var op = (sc.openers&&sc.openers[lang])||sc.openers.en;
+                  sendChatMessage(st, [{role:"ai",text:op.text,pt:op.pt}]);
+                } else { sendChatMessage(st); }
+              },style:{padding:"5px 10px",borderRadius:14,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:11}},st);
+            })
+          ),
+
+          // Input + Mic bar
+          h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
+            h("button",{onClick:toggleChatMic,title:"Falar no microfone em "+LANG_META[lang].label,style:{padding:"11px 14px",borderRadius:12,border:"none",background:chatMicOn?"#EF4444":"linear-gradient(135deg,#22C55E,#16A34A)",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:800,flexShrink:0}},chatMicOn?"\u{1F534}":"\u{1F3A4}"),
+            h("input",{
+              value:chatInput,
+              onChange:function(e){setChatInput(e.target.value);},
+              onKeyDown:function(e){if(e.key==="Enter") sendChatMessage();},
+              placeholder: chatMicOn ? ("Ouvindo em "+LANG_META[lang].label+"...") : ("Escreva ou aperte \u{1F3A4} para falar em "+LANG_META[lang].label+"..."),
+              style:{flex:1,padding:"11px 13px",borderRadius:12,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:13,outline:"none"}
+            }),
+            h("button",{disabled:chatLoading||!chatInput.trim(),onClick:function(){sendChatMessage();},style:{padding:"11px 18px",borderRadius:12,border:"none",background:chatLoading?"#475569":"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:chatLoading?"wait":"pointer",fontSize:12,fontWeight:700,flexShrink:0}},"Enviar")
+          )
+        );
+      })(),
+
       tab==="writing"&&(function(){
         var item = wrDeck[wrIdx];
         return h("div",{style:{maxWidth:660,margin:"0 auto"}},
@@ -4426,7 +5066,7 @@ function App() {
           last7.push({date:dt.slice(5), total:tot, correct:cor, studied:studyLog.indexOf(dt)>=0 || tot>0});
         }
         var maxBar = Math.max.apply(null, last7.map(function(d){return d.total;})) || 1;
-        var typeIcon = function(t){ return t==="quiz"?"\u{1F3AF} Quiz":t==="flashcards"?"\u{1F0CF} Flashcards":t==="dialogue"?"\u{1F3AD} Di\u00E1logo":t==="writing"?"\u270D\uFE0F Escrita":"\u{1F3A7} Escuta"; };
+        var typeIcon = function(t){ return t==="quiz"?"\u{1F3AF} Quiz":t==="flashcards"?"\u{1F0CF} Flashcards":t==="dialogue"?"\u{1F3AD} Di\u00E1logo":t==="writing"?"\u270D\uFE0F Escrita":t==="podcast"?"\u{1F3A7} Podcast":t==="chat"?"\u{1F4AC} Chat IA":"\u{1F3A7} Escuta"; };
 
         return h("div",{style:{maxWidth:740,margin:"0 auto"}},
           h("div",{style:{fontSize:18,fontWeight:700,color:T.accentLt,marginBottom:16,textAlign:"center"}},"\u{1F4CA} Progresso & Hist\u00F3rico ("+LANG_META[lang].flag+" "+LANG_META[lang].name+")"),
