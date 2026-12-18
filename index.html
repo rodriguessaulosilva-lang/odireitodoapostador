@@ -276,7 +276,7 @@ function collectSyncData(){
   try{
     for(var i=0;i<localStorage.length;i++){
       var k=localStorage.key(i);
-      if(k&&(k.startsWith("linguas_")||k.startsWith("eng_"))&&k!=="linguas_auth"&&k!=="linguas_sync_ts"&&k!=="linguas_sb_cfg"){
+      if(k&&(k.startsWith("linguas_")||k.startsWith("eng_"))&&k!=="linguas_auth"&&k!=="linguas_sync_ts"&&k!=="linguas_sb_cfg"&&k!=="linguas_gemini_key"){
         data[k]=localStorage.getItem(k);
       }
     }
@@ -351,7 +351,7 @@ function supabasePull(force){
       var keys=Object.keys(remoteData);
       for(var i=0;i<keys.length;i++){
         var k=keys[i];
-        if(k!=="_ts"&&k!=="linguas_auth"&&k!=="linguas_sync_ts"&&k!=="linguas_sb_cfg"){
+        if(k!=="_ts"&&k!=="linguas_auth"&&k!=="linguas_sync_ts"&&k!=="linguas_sb_cfg"&&k!=="linguas_gemini_key"){
           try{localStorage.setItem(k,remoteData[k]);}catch(e){}
         }
       }
@@ -927,6 +927,22 @@ function App() {
     try { return (typeof window!=="undefined" && window.speechSynthesis) ? window.speechSynthesis.getVoices() : []; } catch(e){ return []; }
   });
   const [showVoiceModal, setShowVoiceModal] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
+  const [aiQuery, setAiQuery] = useState("");
+  const [aiDir, setAiDir] = useState("toPt");
+  const [aiLang, setAiLang] = useState("en");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResult, setAiResult] = useState(null);
+  const [aiError, setAiError] = useState("");
+  const [aiShowKey, setAiShowKey] = useState(false);
+  const [aiKeyDraft, setAiKeyDraft] = useState("");
+  const [aiSavedMsg, setAiSavedMsg] = useState("");
+  const [geminiKey, setGeminiKey] = useState(function(){
+    try { return (localStorage.getItem("linguas_gemini_key")||"").trim(); } catch(e){ return ""; }
+  });
+  const [aiHistory, setAiHistory] = useState(function(){
+    try { return JSON.parse(localStorage.getItem("linguas_ai_hist_v1")||"[]")||[]; } catch(e){ return []; }
+  });
   const [voicePrefs, setVoicePrefs] = useState(function(){
     try { return JSON.parse(localStorage.getItem("linguas_voice_prefs_v1")||"{}")||{}; } catch(e){ return {}; }
   });
@@ -1173,15 +1189,324 @@ function App() {
     if(profile) try{localStorage.setItem("linguas_"+lang+"_status_"+profile,JSON.stringify(ls));}catch(e){}
   };
   var getStatus = function(id){ return (wordStatus[lang]||{})[id]||""; };
-  var addCustomWord = function(w) {
-    var cw = (customWords[lang]||[]).slice();
-    var maxId = Math.max.apply(null, W.map(function(x){return x[0];}));
+  var addCustomWord = function(w, targetLang) {
+    var lg = targetLang || lang;
+    var baseList = (LD[lg] && LD[lg].words) ? LD[lg].words : W;
+    var cw = (customWords[lg]||[]).slice();
+    var maxId = 0;
+    baseList.forEach(function(x){if(x[0]>maxId)maxId=x[0];});
     cw.forEach(function(x){if(x[0]>maxId)maxId=x[0];});
     w[0] = maxId + 1;
     cw.push(w);
-    var all = Object.assign({}, customWords); all[lang] = cw;
+    var all = Object.assign({}, customWords); all[lg] = cw;
     setCustomWords(all);
-    if(profile) try{localStorage.setItem("linguas_"+lang+"_custom_"+profile,JSON.stringify(cw));}catch(e){}
+    if(profile) try{localStorage.setItem("linguas_"+lg+"_custom_"+profile,JSON.stringify(cw));}catch(e){}
+    if(typeof syncToCloud === "function") setTimeout(function(){ syncToCloud(); }, 300);
+  };
+
+  // === Tutor IA (Dicionário Inteligente + Gemini API opcional) ===
+  var GEMINI_MODELS = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
+
+  var saveGeminiKey = function(val){
+    var clean = String(val||"").trim();
+    setGeminiKey(clean);
+    setAiKeyDraft(clean);
+    try {
+      if(clean) localStorage.setItem("linguas_gemini_key", clean);
+      else localStorage.removeItem("linguas_gemini_key");
+    } catch(e){}
+  };
+
+  var pushAiHistory = function(term, lg, dir){
+    var clean = String(term||"").trim();
+    if(!clean) return;
+    setAiHistory(function(prev){
+      var next = [{q:clean, lang:lg, dir:dir, ts:Date.now()}].concat(
+        (prev||[]).filter(function(item){ return !(item.q.toLowerCase()===clean.toLowerCase() && item.lang===lg); })
+      ).slice(0, 12);
+      try { localStorage.setItem("linguas_ai_hist_v1", JSON.stringify(next)); } catch(e){}
+      return next;
+    });
+  };
+
+  var searchLocalVocab = function(term, targetLang){
+    var q = String(term||"").trim().toLowerCase();
+    if(!q) return { inLang: [], otherLangs: [] };
+    var getAllFor = function(lg){
+      return ((LD[lg]&&LD[lg].words)||[]).concat(customWords[lg]||[]);
+    };
+    var exact = [], partial = [];
+    getAllFor(targetLang).forEach(function(w){
+      var w1 = String(w[1]||"").toLowerCase();
+      var w2 = String(w[2]||"").toLowerCase();
+      if(w1 === q || w2 === q) exact.push(w);
+      else if(w1.indexOf(q) !== -1 || w2.indexOf(q) !== -1) partial.push(w);
+    });
+    var inLang = exact.concat(partial).slice(0, 4);
+    var otherLangs = [];
+    if(inLang.length === 0){
+      ["en","it","fr","es"].forEach(function(lg){
+        if(lg === targetLang) return;
+        var found = getAllFor(lg).find(function(w){
+          return String(w[1]||"").toLowerCase() === q;
+        });
+        if(found) otherLangs.push({lang:lg, word:found});
+      });
+    }
+    return { inLang: inLang, otherLangs: otherLangs };
+  };
+
+  var callGeminiApi = function(promptText, apiKey){
+    var idx = 0;
+    var tryNext = function(lastErr){
+      if(idx >= GEMINI_MODELS.length) return Promise.reject(lastErr || new Error("Nenhum modelo Gemini respondeu."));
+      var model = GEMINI_MODELS[idx++];
+      return fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: promptText }] }],
+          generationConfig: { temperature: 0.3, maxOutputTokens: 700 }
+        })
+      }).then(function(res){
+        if(!res.ok){
+          return res.text().then(function(txt){
+            var err = new Error("HTTP " + res.status + ": " + txt.slice(0, 180));
+            err.status = res.status;
+            if(res.status === 400 || res.status === 401 || res.status === 403) throw err;
+            return tryNext(err);
+          });
+        }
+        return res.json().then(function(json){
+          var text = (json && json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts)
+            ? json.candidates[0].content.parts.map(function(p){ return p.text || ""; }).join("").trim()
+            : "";
+          if(!text) return tryNext(new Error("Resposta vazia do modelo " + model));
+          return { text: text, model: model };
+        });
+      }).catch(function(err){
+        if(err && (err.status === 400 || err.status === 401 || err.status === 403)) throw err;
+        return tryNext(err);
+      });
+    };
+    return tryNext(null);
+  };
+
+  var callFreeLookup = function(term, targetLang, dir){
+    var mmPair = dir === "fromPt" ? ("pt|" + targetLang) : (targetLang + "|pt-BR");
+    var mmUrl = "https://api.mymemory.translated.net/get?q=" + encodeURIComponent(term) + "&langpair=" + encodeURIComponent(mmPair);
+    return fetch(mmUrl).then(function(r){
+      if(!r.ok) throw new Error("Serviço de tradução indisponível (HTTP " + r.status + ")");
+      return r.json();
+    }).then(function(mm){
+      var translated = (mm && mm.responseData && mm.responseData.translatedText) ? String(mm.responseData.translatedText).trim() : "";
+      var alts = [];
+      if(mm && Array.isArray(mm.matches)){
+        mm.matches.forEach(function(m){
+          var t = String(m.translation||"").trim();
+          if(t && t.toLowerCase() !== translated.toLowerCase() && t.toLowerCase() !== term.toLowerCase() && t.length < 90 && alts.indexOf(t) === -1){
+            alts.push(t);
+          }
+        });
+      }
+      var wordTarget = dir === "fromPt" ? translated : term;
+      var wordPt = dir === "fromPt" ? term : translated;
+      var baseObj = {
+        mode: dir,
+        source: "free",
+        lang: targetLang,
+        word: wordTarget || term,
+        translation: wordPt || translated || "—",
+        alternatives: alts.slice(0, 4),
+        phonetic: "",
+        pronunciation: "",
+        grammar: "",
+        falseFriend: "",
+        definitions: [],
+        synonyms: [],
+        examples: []
+      };
+      var cleanEnWord = String(wordTarget||"").trim().replace(/^to\s+/i, "");
+      if(targetLang === "en" && cleanEnWord && cleanEnWord.split(/\s+/).length <= 2 && /^[a-zA-Z\-'\s]+$/.test(cleanEnWord)){
+        return fetch("https://api.dictionaryapi.dev/api/v2/entries/en/" + encodeURIComponent(cleanEnWord.toLowerCase()))
+          .then(function(dr){ return dr.ok ? dr.json() : null; })
+          .then(function(djson){
+            if(Array.isArray(djson) && djson[0]){
+              var entry = djson[0];
+              baseObj.phonetic = entry.phonetic || ((entry.phonetics||[]).find(function(p){return p.text;})||{}).text || "";
+              var posList = [], defs = [], exs = [], syns = [];
+              (entry.meanings||[]).forEach(function(m){
+                if(m.partOfSpeech && posList.indexOf(m.partOfSpeech)===-1) posList.push(m.partOfSpeech);
+                (m.synonyms||[]).forEach(function(s){ if(syns.length<6 && syns.indexOf(s)===-1) syns.push(s); });
+                (m.definitions||[]).forEach(function(d){
+                  if(defs.length < 3 && d.definition) defs.push((m.partOfSpeech ? "(" + m.partOfSpeech + ") " : "") + d.definition);
+                  if(exs.length < 2 && d.example) exs.push({text: d.example, pt: ""});
+                  (d.synonyms||[]).forEach(function(s){ if(syns.length<6 && syns.indexOf(s)===-1) syns.push(s); });
+                });
+              });
+              baseObj.grammar = posList.join(", ");
+              baseObj.definitions = defs;
+              baseObj.synonyms = syns;
+              baseObj.examples = exs;
+              if(exs.length > 0){
+                return fetch("https://api.mymemory.translated.net/get?q=" + encodeURIComponent(exs[0].text) + "&langpair=en|pt-BR")
+                  .then(function(er){ return er.ok ? er.json() : null; })
+                  .then(function(ej){
+                    if(ej && ej.responseData && ej.responseData.translatedText) baseObj.examples[0].pt = ej.responseData.translatedText;
+                    return baseObj;
+                  }).catch(function(){ return baseObj; });
+              }
+            }
+            return baseObj;
+          }).catch(function(){ return baseObj; });
+      }
+      return baseObj;
+    });
+  };
+
+  var parseGeminiWordJson = function(rawText, term, targetLang, dir){
+    var cleaned = String(rawText||"").trim()
+      .replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+    var m = cleaned.match(/\{[\s\S]*\}/);
+    if(m){
+      try {
+        var obj = JSON.parse(m[0]);
+        return {
+          mode: dir,
+          source: "gemini",
+          lang: targetLang,
+          word: obj.word || (dir==="toPt" ? term : ""),
+          translation: obj.translation || (dir==="fromPt" ? term : ""),
+          pronunciation: obj.pronunciation || "",
+          phonetic: obj.phonetic || "",
+          grammar: obj.grammar || "",
+          falseFriend: obj.falseFriend || "",
+          alternatives: Array.isArray(obj.alternatives) ? obj.alternatives.slice(0,4) : [],
+          synonyms: Array.isArray(obj.synonyms) ? obj.synonyms.slice(0,6) : [],
+          definitions: [],
+          examples: Array.isArray(obj.examples) ? obj.examples.slice(0,3).map(function(ex){
+            return { text: String(ex.text||""), pt: String(ex.pt||"") };
+          }).filter(function(ex){ return ex.text; }) : []
+        };
+      } catch(e){}
+    }
+    return {
+      mode: "ask",
+      source: "gemini",
+      lang: targetLang,
+      word: term,
+      answer: rawText
+    };
+  };
+
+  var runAiLookup = function(customTerm, dirOverride, langOverride){
+    var term = String(customTerm !== undefined ? customTerm : aiQuery).trim();
+    var useDir = dirOverride || aiDir;
+    var useLang = langOverride || aiLang;
+    if(!term) return;
+    setAiQuery(term);
+    setAiDir(useDir);
+    setAiLang(useLang);
+    setAiLoading(true);
+    setAiError("");
+    setAiSavedMsg("");
+    pushAiHistory(term, useLang, useDir);
+
+    var localHits = searchLocalVocab(term, useLang);
+    var langLabel = (LANG_META[useLang] && LANG_META[useLang].label) ? LANG_META[useLang].label : useLang;
+    var activeKey = String(geminiKey||"").trim();
+
+    if(activeKey){
+      var promptText = "";
+      if(useDir === "ask"){
+        promptText = "Você é um tutor prático e direto de " + langLabel + " para um estudante brasileiro.\n" +
+          "Responda em português do Brasil, de forma clara e objetiva (máximo 180 palavras), com exemplos práticos em " + langLabel + " seguidos da tradução em português.\n" +
+          "Pergunta do aluno: " + term;
+      } else {
+        var dirDesc = useDir === "fromPt"
+          ? ("Traduza do Português para " + langLabel + " a palavra ou expressão: \"" + term + "\".")
+          : ("Explique em Português a palavra ou expressão em " + langLabel + ": \"" + term + "\".");
+        promptText = "Você é um tutor de " + langLabel + " para brasileiros. " + dirDesc + "\n" +
+          "Responda APENAS com JSON válido (sem markdown, sem texto fora do JSON) neste formato exato:\n" +
+          "{\"word\":\"palavra ou expressão em " + langLabel + "\",\"translation\":\"tradução natural em português\",\"pronunciation\":\"dica simples de pronúncia para brasileiros\",\"grammar\":\"classe gramatical e nota curta de uso\",\"falseFriend\":\"alerta de falso cognato se existir, senão vazio\",\"alternatives\":[\"sinônimo ou tradução alternativa\"],\"examples\":[{\"text\":\"frase natural curta em " + langLabel + "\",\"pt\":\"tradução em português\"},{\"text\":\"segunda frase natural em " + langLabel + "\",\"pt\":\"tradução em português\"}]}";
+      }
+      callGeminiApi(promptText, activeKey).then(function(res){
+        var parsed = useDir === "ask"
+          ? { mode:"ask", source:"gemini", model:res.model, lang:useLang, word:term, answer:res.text, local:localHits }
+          : Object.assign(parseGeminiWordJson(res.text, term, useLang, useDir), { model:res.model, local:localHits });
+        setAiResult(parsed);
+        setAiLoading(false);
+      }).catch(function(err){
+        var msg = (err && (err.status===400||err.status===401||err.status===403))
+          ? "Chave Gemini inválida ou sem permissão. Usando o dicionário gratuito como alternativa."
+          : "Gemini temporariamente indisponível (" + (err&&err.message?err.message.slice(0,80):"erro de rede") + "). Usando o dicionário gratuito.";
+        if(useDir === "ask"){
+          setAiError(msg);
+          setAiResult({ mode:"ask", source:"local", lang:useLang, word:term, answer:"", local:localHits });
+          setAiLoading(false);
+        } else {
+          callFreeLookup(term, useLang, useDir).then(function(freeRes){
+            freeRes.local = localHits;
+            freeRes.notice = msg;
+            setAiResult(freeRes);
+            setAiLoading(false);
+          }).catch(function(e2){
+            setAiError(msg + " " + (e2&&e2.message||""));
+            setAiResult({ mode:useDir, source:"local", lang:useLang, word:term, translation:"", local:localHits });
+            setAiLoading(false);
+          });
+        }
+      });
+    } else {
+      if(useDir === "ask"){
+        callFreeLookup(term, useLang, "toPt").then(function(freeRes){
+          freeRes.local = localHits;
+          freeRes.needKeyForAsk = true;
+          setAiResult(freeRes);
+          setAiLoading(false);
+        }).catch(function(){
+          setAiResult({ mode:"ask", source:"free", lang:useLang, word:term, needKeyForAsk:true, local:localHits });
+          setAiLoading(false);
+        });
+      } else {
+        callFreeLookup(term, useLang, useDir).then(function(freeRes){
+          freeRes.local = localHits;
+          setAiResult(freeRes);
+          setAiLoading(false);
+        }).catch(function(err){
+          setAiError("Não foi possível consultar o dicionário online (" + (err&&err.message||"sem conexão") + ").");
+          setAiResult({ mode:useDir, source:"local", lang:useLang, word:term, translation:"", local:localHits });
+          setAiLoading(false);
+        });
+      }
+    }
+  };
+
+  var openAiModal = function(prefill, dirOverride){
+    setAiLang(lang);
+    setAiKeyDraft(geminiKey);
+    setAiSavedMsg("");
+    setShowAiModal(true);
+    if(prefill && String(prefill).trim()){
+      var q = String(prefill).trim();
+      setAiQuery(q);
+      setTimeout(function(){ runAiLookup(q, dirOverride || "toPt", lang); }, 30);
+    }
+  };
+
+  var saveAiWordToVocab = function(res){
+    if(!res || !res.word || !res.translation || res.translation === "—") return;
+    var targetLg = res.lang || lang;
+    var catsForLang = (LD[targetLg] && LD[targetLg].cats && LD[targetLg].cats.length) ? LD[targetLg].cats : CATS;
+    var defaultCat = catsForLang.length ? catsForLang[0].id : "custom";
+    var ex0 = (res.examples && res.examples[0]) ? res.examples[0] : {text:"", pt:""};
+    var extraParts = [];
+    if(res.pronunciation) extraParts.push("Pronúncia: " + res.pronunciation);
+    else if(res.phonetic) extraParts.push(res.phonetic);
+    if(res.grammar) extraParts.push(res.grammar);
+    if(res.falseFriend) extraParts.push("Falso cognato: " + res.falseFriend);
+    addCustomWord([0, res.word.trim(), res.translation.trim(), ex0.text||"", ex0.pt||"", defaultCat, extraParts.join(" · "), ""], targetLg);
+    setAiSavedMsg("Salva no seu vocabulário de " + (LANG_META[targetLg]?LANG_META[targetLg].label:targetLg) + " e sincronizada!");
   };
   // === Text-to-Speech (Voz distinta por idioma) ===
   var TTS_LANGS = {en:"en-US",it:"it-IT",fr:"fr-FR",es:"es-ES"};
@@ -1986,10 +2311,11 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v36")),
+            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v37")),
             h("div",{style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
+            h("button",{onClick:function(){openAiModal("")},title:"Pesquisar palavras ou tirar dúvidas com IA",style:{padding:"5px 10px",borderRadius:8,background:"linear-gradient(135deg,#6366F1,#8B5CF6)",border:"none",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700,boxShadow:"0 2px 8px rgba(99,102,241,0.35)"}},"\u2728 Tutor IA"),
             h("button",{onClick:function(){setShowVoiceModal(true)},title:"Configurar voz de cada idioma",style:{padding:"5px 10px",borderRadius:8,background:T.card,border:"1px solid "+T.border,color:T.accentLt,cursor:"pointer",fontSize:11,fontWeight:600}},"\u{1F399}\uFE0F Vozes"),
             h("button",{onClick:function(){setTheme(theme==="dark"?"light":"dark")},style:{padding:"5px 10px",borderRadius:8,background:T.card,border:"1px solid "+T.border,color:T.textSec,cursor:"pointer",fontSize:11}},theme==="dark"?"\u2600\uFE0F":"\u{1F319}"),
             h("button",{onClick:logout,style:{padding:"5px 10px",borderRadius:8,background:T.danger,border:"none",color:T.dangerTx,cursor:"pointer",fontSize:10}},"Sair")
@@ -2010,8 +2336,13 @@ function App() {
           CATS.map(function(c){return h("button",{key:c.id,onClick:function(){setCat(c.id);setPage(1)},style:{padding:"4px 9px",borderRadius:16,border:"1px solid",cursor:"pointer",fontSize:11,fontWeight:600,borderColor:cat===c.id?c.color:T.border,background:cat===c.id?c.color+T.catBg:"transparent",color:cat===c.id?c.color:T.textMuted}},c.label+(cat===c.id?" ("+filtered.length+")":""));})
         ),
         h("div",{style:{display:"flex",gap:6,marginBottom:10}},
-          h("input",{placeholder:"\u{1F50D} Buscar em todas as categorias...",value:search,onChange:function(e){setSearch(e.target.value);setPage(1)},style:{flex:1,padding:"8px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:12,outline:"none"}}),
+          h("input",{placeholder:"\u{1F50D} Buscar no vocabul\u00E1rio ou pesquisar com IA...",value:search,onChange:function(e){setSearch(e.target.value);setPage(1)},onKeyDown:function(e){if(e.key==="Enter"&&search.trim()&&filtered.length===0){openAiModal(search.trim(),"toPt");}},style:{flex:1,padding:"8px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:12,outline:"none"}}),
+          search.trim()&&h("button",{onClick:function(){openAiModal(search.trim(),"toPt")},title:"Pesquisar esta palavra no Tutor IA",style:{padding:"6px 10px",borderRadius:8,background:"linear-gradient(135deg,#6366F1,#8B5CF6)",border:"none",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700,whiteSpace:"nowrap"}},"\u2728 IA"),
           search&&h("button",{onClick:function(){setSearch("");setPage(1)},style:{padding:"6px 10px",borderRadius:8,background:T.border,border:"none",color:T.textSec,cursor:"pointer"}},"\u2715")
+        ),
+        search.trim()&&filtered.length===0&&h("div",{style:{background:T.card,border:"1px dashed #6366F1",borderRadius:10,padding:"10px 12px",marginBottom:10,display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:8}},
+          h("div",{style:{fontSize:12,color:T.textSec}},"Nenhuma palavra encontrada para ",h("strong",{style:{color:T.text}},"\""+search.trim()+"\"")," no seu banco local."),
+          h("button",{onClick:function(){openAiModal(search.trim(),"toPt")},style:{padding:"6px 12px",borderRadius:8,background:"linear-gradient(135deg,#6366F1,#8B5CF6)",border:"none",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2728 Pesquisar \""+search.trim()+"\" com Tutor IA")
         ),
         h("div",{style:{display:"flex",gap:4,marginBottom:6,flexWrap:"wrap",alignItems:"center"}},
           h("button",{onClick:function(){setStatusFilter("all")},style:Object.assign({},btn(statusFilter==="all"),{fontSize:10,padding:"4px 8px"})},"Todas ("+W.length+")"),
@@ -3253,6 +3584,226 @@ function App() {
           )
         );
       })(),
+
+      !showAiModal&&h("button",{onClick:function(){openAiModal("")},title:"Abrir Tutor IA de qualquer tela",style:{position:"fixed",bottom:"16px",left:"16px",zIndex:900,padding:"9px 14px",borderRadius:24,border:"1px solid rgba(139,92,246,0.5)",background:"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:"pointer",fontSize:12,fontWeight:700,boxShadow:"0 4px 16px rgba(99,102,241,0.45)",display:"flex",alignItems:"center",gap:6}},"\u2728 IA"),
+
+      showAiModal&&h("div",{onClick:function(){setShowAiModal(false)},style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.68)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1100,padding:12}},
+        h("div",{onClick:function(e){e.stopPropagation()},style:{background:T.card,border:"1px solid "+T.border,borderRadius:16,padding:18,maxWidth:580,width:"100%",maxHeight:"90vh",overflowY:"auto",color:T.text,boxShadow:"0 12px 40px rgba(0,0,0,0.45)"}},
+          // Header
+          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:10}},
+            h("div",null,
+              h("div",{style:{fontSize:17,fontWeight:800,color:T.accentLt,display:"flex",alignItems:"center",gap:6}},"\u2728 Tutor IA & Dicion\u00E1rio"),
+              h("div",{style:{fontSize:11,color:T.textSec,marginTop:2}},geminiKey ? "\u2705 Modo Gemini IA ativo (explica\u00E7\u00F5es completas + perguntas livres)" : "\u26A1 Modo Gratuito ativo (banco local + tradutor + dicion\u00E1rio)")
+            ),
+            h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
+              h("button",{onClick:function(){setAiKeyDraft(geminiKey);setAiShowKey(!aiShowKey);},title:"Configurar chave gratuita do Gemini",style:{padding:"5px 9px",borderRadius:8,border:"1px solid "+(geminiKey?"#22C55E":T.border),background:aiShowKey?T.accent+"22":T.bg,color:geminiKey?"#22C55E":T.textSec,cursor:"pointer",fontSize:11,fontWeight:600}},"\u2699\uFE0F Chave Gemini"),
+              h("button",{onClick:function(){setShowAiModal(false)},style:{padding:"5px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:12}},"\u2715")
+            )
+          ),
+
+          // Collapsible Gemini API Key Settings
+          aiShowKey&&h("div",{style:{background:T.bg,border:"1px solid #6366F1",borderRadius:12,padding:12,marginBottom:12,fontSize:12}},
+            h("div",{style:{fontWeight:700,color:T.accentLt,marginBottom:6}},"\u{1F511} Ativar Modo Gemini IA completo (100% gratuito)"),
+            h("div",{style:{color:T.textSec,lineHeight:1.5,marginBottom:8,fontSize:11}},
+              "1. Abra o ",
+              h("a",{href:"https://aistudio.google.com/api-keys",target:"_blank",rel:"noopener noreferrer",style:{color:"#60A5FA",fontWeight:700,textDecoration:"underline"}},"Google AI Studio (aistudio.google.com/api-keys)"),
+              " com sua conta Google (sem cart\u00E3o de cr\u00E9dito).",h("br"),
+              "2. Clique em ",h("strong",null,"Create API key")," e copie a chave.",h("br"),
+              "3. Cole abaixo. Ela fica salva ",h("strong",null,"apenas neste navegador")," e nunca vai para o GitHub nem para a nuvem."
+            ),
+            h("div",{style:{display:"flex",gap:6,flexWrap:"wrap"}},
+              h("input",{type:"password",value:aiKeyDraft,onChange:function(e){setAiKeyDraft(e.target.value)},placeholder:"Cole sua chave AIza...",style:{flex:1,minWidth:180,padding:"7px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.text,fontSize:12,outline:"none"}}),
+              h("button",{onClick:function(){saveGeminiKey(aiKeyDraft);setAiShowKey(false);},style:{padding:"7px 12px",borderRadius:8,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"Salvar"),
+              geminiKey&&h("button",{onClick:function(){saveGeminiKey("");setAiShowKey(false);},style:{padding:"7px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:"#EF4444",cursor:"pointer",fontSize:11,fontWeight:600}},"Remover")
+            )
+          ),
+
+          // Language selector inside modal
+          h("div",{style:{display:"flex",gap:4,flexWrap:"wrap",marginBottom:8}},
+            ["en","it","fr","es"].map(function(lg){
+              var m = LANG_META[lg];
+              var on = aiLang === lg;
+              return h("button",{key:lg,onClick:function(){setAiLang(lg);},style:{padding:"4px 10px",borderRadius:8,border:"1px solid "+(on?T.accentLt:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:11,fontWeight:on?700:500}},m.flag+" "+m.label);
+            })
+          ),
+
+          // Mode tabs
+          h("div",{style:{display:"flex",gap:4,flexWrap:"wrap",marginBottom:10}},
+            [
+              ["toPt", (LANG_META[aiLang]?LANG_META[aiLang].flag:"")+" "+(LANG_META[aiLang]?LANG_META[aiLang].label:"")+" \u2192 PT"],
+              ["fromPt", "\u{1F1E7}\u{1F1F7} PT \u2192 "+(LANG_META[aiLang]?LANG_META[aiLang].label:"")],
+              ["ask", "\u{1F4AC} Pergunta Livre"]
+            ].map(function(md){
+              var on = aiDir === md[0];
+              return h("button",{key:md[0],onClick:function(){setAiDir(md[0]);},style:{flex:1,minWidth:110,padding:"6px 8px",borderRadius:8,border:"1px solid "+(on?"#8B5CF6":T.border),background:on?"rgba(139,92,246,0.18)":T.bg,color:on?T.text:T.textSec,cursor:"pointer",fontSize:11,fontWeight:on?700:500}},md[1]);
+            })
+          ),
+
+          // Search input
+          h("div",{style:{display:"flex",gap:6,marginBottom:10}},
+            h("input",{
+              autoFocus:true,
+              value:aiQuery,
+              onChange:function(e){setAiQuery(e.target.value)},
+              onKeyDown:function(e){if(e.key==="Enter") runAiLookup();},
+              placeholder: aiDir==="ask"
+                ? ("Ex: Qual a diferen\u00E7a entre actually e currently em " + (LANG_META[aiLang]?LANG_META[aiLang].label:"") + "?")
+                : aiDir==="fromPt"
+                ? ("Digite em portugu\u00EAs (ex: apesar de, compromisso)...")
+                : ("Digite uma palavra ou frase em " + (LANG_META[aiLang]?LANG_META[aiLang].label:"") + "..."),
+              style:{flex:1,padding:"10px 12px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,fontSize:13,outline:"none"}
+            }),
+            h("button",{disabled:aiLoading||!aiQuery.trim(),onClick:function(){runAiLookup();},style:{padding:"10px 16px",borderRadius:10,border:"none",background:aiLoading?"#475569":"linear-gradient(135deg,#6366F1,#8B5CF6)",color:"#fff",cursor:aiLoading?"wait":"pointer",fontSize:12,fontWeight:700,whiteSpace:"nowrap"}},aiLoading?"Buscando...":"\u{1F50D} Pesquisar")
+          ),
+
+          // Recent lookups
+          aiHistory.length>0&&h("div",{style:{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center",marginBottom:12}},
+            h("span",{style:{fontSize:10,color:T.textMuted}},"Recentes:"),
+            aiHistory.slice(0,8).map(function(item,idx){
+              return h("button",{key:idx,onClick:function(){runAiLookup(item.q, item.dir||"toPt", item.lang||aiLang);},style:{padding:"3px 8px",borderRadius:12,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:10}},(LANG_META[item.lang]?LANG_META[item.lang].flag+" ":"")+item.q);
+            }),
+            h("button",{onClick:function(){setAiHistory([]);try{localStorage.removeItem("linguas_ai_hist_v1");}catch(e){}},style:{padding:"2px 6px",borderRadius:8,border:"none",background:"transparent",color:T.textMuted,cursor:"pointer",fontSize:10}},"Limpar")
+          ),
+
+          // Error banner
+          aiError&&h("div",{style:{background:"rgba(239,68,68,0.12)",border:"1px solid rgba(239,68,68,0.4)",borderRadius:10,padding:"8px 12px",marginBottom:10,fontSize:12,color:"#FCA5A5"}},aiError),
+
+          // Loading indicator
+          aiLoading&&h("div",{style:{textAlign:"center",padding:"24px 10px",color:T.textSec,fontSize:13}},"\u2728 Consultando "+(geminiKey?"Gemini IA":"dicion\u00E1rio inteligente")+"..."),
+
+          // Empty helper state
+          !aiLoading&&!aiResult&&h("div",{style:{background:T.bg,border:"1px solid "+T.border,borderRadius:12,padding:14,fontSize:12,color:T.textSec,lineHeight:1.6}},
+            h("div",{style:{fontWeight:700,color:T.text,marginBottom:4}},"Como usar o Tutor IA:"),
+            h("div",null,"\u2022 Digite qualquer palavra desconhecida durante um Quiz, Flashcard, Escuta ou M\u00FAsica."),
+            h("div",null,"\u2022 Ele verifica primeiro o seu banco local, traduz, mostra exemplos, fala na voz do idioma e permite ",h("strong",{style:{color:T.accentLt}},"salvar em 1 clique")," no seu vocabul\u00E1rio."),
+            !geminiKey&&h("div",{style:{marginTop:8,fontSize:11,color:"#93C5FD"}},"\u{1F4A1} Dica: clique em ",h("strong",null,"\u2699\uFE0F Chave Gemini")," acima para ativar explica\u00E7\u00F5es completas de gram\u00E1tica, falsos cognatos e perguntas livres (gr\u00E1tis).")
+          ),
+
+          // Result Panel
+          !aiLoading&&aiResult&&h("div",null,
+            // Notice if fallback happened
+            aiResult.notice&&h("div",{style:{background:"rgba(245,158,11,0.12)",border:"1px solid rgba(245,158,11,0.4)",borderRadius:8,padding:"7px 10px",marginBottom:10,fontSize:11,color:"#FCD34D"}},aiResult.notice),
+
+            // Local vocabulary matches
+            aiResult.local&&aiResult.local.inLang&&aiResult.local.inLang.length>0&&h("div",{style:{background:"rgba(34,197,94,0.08)",border:"1px solid rgba(34,197,94,0.35)",borderRadius:12,padding:10,marginBottom:10}},
+              h("div",{style:{fontSize:11,fontWeight:700,color:"#4ADE80",marginBottom:6}},"\u{1F4DA} J\u00E1 est\u00E1 no seu vocabul\u00E1rio de "+(LANG_META[aiResult.lang]?LANG_META[aiResult.lang].label:"")+":"),
+              aiResult.local.inLang.map(function(w){
+                var st = ((wordStatus[aiResult.lang]||{})[w[0]])||"";
+                var stBadge = st==="learned"?"\u2705 Aprendida":st==="review"?"\u{1F504} Revis\u00E3o":"\u{1F195} Nova";
+                return h("div",{key:w[0],style:{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,padding:"5px 0",borderTop:"1px solid rgba(255,255,255,0.06)"}},
+                  h("div",{style:{flex:1}},
+                    h("span",{style:{fontWeight:700,color:T.text,fontSize:13}},w[1]),
+                    h("span",{style:{color:T.textSec,fontSize:12}}," \u2014 "+w[2]),
+                    w[3]&&h("div",{style:{fontSize:11,color:T.exText,marginTop:2}},w[3])
+                  ),
+                  h("div",{style:{display:"flex",alignItems:"center",gap:6}},
+                    h("span",{style:{fontSize:10,padding:"2px 6px",borderRadius:8,background:T.bg,color:T.textSec}},stBadge),
+                    h("button",{onClick:function(){speakInLang(w[1],"ai_loc_"+w[0],aiResult.lang,false)},style:{padding:"3px 7px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}")
+                  )
+                );
+              })
+            ),
+
+            // Hint if found in another language locally
+            aiResult.local&&aiResult.local.otherLangs&&aiResult.local.otherLangs.length>0&&h("div",{style:{background:"rgba(59,130,246,0.1)",border:"1px solid rgba(59,130,246,0.3)",borderRadius:10,padding:"7px 10px",marginBottom:10,fontSize:11,color:"#93C5FD"}},
+              "\u{1F4A1} Esta palavra existe no seu banco de ",
+              aiResult.local.otherLangs.map(function(o,idx){
+                return h("span",{key:o.lang},
+                  idx>0?", ":"",
+                  h("strong",null,(LANG_META[o.lang]?LANG_META[o.lang].flag+" "+LANG_META[o.lang].label:o.lang)),
+                  " (",o.word[1]," = ",o.word[2],")"
+                );
+              })
+            ),
+
+            // Ask mode prompt when key is missing
+            aiResult.needKeyForAsk&&h("div",{style:{background:"rgba(99,102,241,0.12)",border:"1px solid #6366F1",borderRadius:12,padding:12,marginBottom:10,fontSize:12}},
+              h("div",{style:{fontWeight:700,color:T.accentLt,marginBottom:4}},"\u{1F4AC} Pergunta Livre usa o Gemini IA"),
+              h("div",{style:{color:T.textSec,marginBottom:8}},"Para responder perguntas abertas de gram\u00E1tica e uso, ative sua chave gratuita do Google AI Studio (leva 30 segundos, sem cart\u00E3o)."),
+              h("button",{onClick:function(){setAiShowKey(true)},style:{padding:"6px 12px",borderRadius:8,border:"none",background:"#6366F1",color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u2699\uFE0F Colar chave gratuita do Gemini")
+            ),
+
+            // Free-form Gemini answer
+            aiResult.mode==="ask"&&aiResult.answer&&h("div",{style:{background:T.bg,border:"1px solid "+T.border,borderRadius:12,padding:14,marginBottom:10}},
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}},
+                h("span",{style:{fontSize:11,fontWeight:700,color:"#A78BFA"}},"\u2728 Resposta do Tutor Gemini"+(aiResult.model?" ("+aiResult.model+")":"")),
+                h("button",{onClick:function(){setAiDir("toPt");},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10}},"Voltar para tradu\u00E7\u00E3o")
+              ),
+              h("div",{style:{fontSize:13,lineHeight:1.65,color:T.text,whiteSpace:"pre-wrap"}},aiResult.answer)
+            ),
+
+            // Structured Word / Expression Card
+            aiResult.mode!=="ask"&&(aiResult.word||aiResult.translation)&&h("div",{style:{background:T.bg,border:"1px solid "+T.border,borderRadius:12,padding:14}},
+              h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8,flexWrap:"wrap",marginBottom:8}},
+                h("div",null,
+                  h("div",{style:{fontSize:10,fontWeight:700,color:aiResult.source==="gemini"?"#A78BFA":"#60A5FA",marginBottom:3}},
+                    aiResult.source==="gemini"
+                      ? ("\u2728 Gemini IA"+(aiResult.model?" \u00B7 "+aiResult.model:""))
+                      : "\u26A1 Dicion\u00E1rio & Tradutor Gratuito"
+                  ),
+                  h("div",{style:{fontSize:20,fontWeight:800,color:T.text}},aiResult.word),
+                  (aiResult.pronunciation||aiResult.phonetic)&&h("div",{style:{fontSize:12,color:"#93C5FD",marginTop:2}},
+                    aiResult.pronunciation ? ("\u{1F5E3}\uFE0F Pron\u00FAncia: "+aiResult.pronunciation) : ("\u{1F5E3}\uFE0F "+aiResult.phonetic)
+                  )
+                ),
+                h("div",{style:{display:"flex",gap:6}},
+                  h("button",{onClick:function(){speakInLang(aiResult.word,"ai_w",aiResult.lang,false)},style:{padding:"6px 10px",borderRadius:8,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:11,fontWeight:700}},"\u{1F50A} Ouvir"),
+                  h("button",{onClick:function(){speakInLang(aiResult.word,"ai_ws",aiResult.lang,true)},style:{padding:"6px 9px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:11}},"\u{1F422} Lento")
+                )
+              ),
+
+              h("div",{style:{background:T.card,borderRadius:10,padding:"10px 12px",marginBottom:10,borderLeft:"3px solid #22C55E"}},
+                h("div",{style:{fontSize:10,color:T.textMuted,marginBottom:2}},"\u{1F1E7}\u{1F1F7} Tradu\u00E7\u00E3o"),
+                h("div",{style:{fontSize:16,fontWeight:700,color:"#4ADE80"}},aiResult.translation)
+              ),
+
+              aiResult.falseFriend&&h("div",{style:{background:"rgba(245,158,11,0.12)",border:"1px solid rgba(245,158,11,0.45)",borderRadius:10,padding:"8px 10px",marginBottom:10,fontSize:12,color:"#FCD34D"}},
+                h("strong",null,"\u26A0\uFE0F Falso cognato: "),aiResult.falseFriend
+              ),
+
+              aiResult.grammar&&h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},
+                h("strong",{style:{color:T.text}},"Uso / Gram\u00E1tica: "),aiResult.grammar
+              ),
+
+              aiResult.alternatives&&aiResult.alternatives.length>0&&h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},
+                h("strong",{style:{color:T.text}},"Outras tradu\u00E7\u00F5es: "),aiResult.alternatives.join(" \u00B7 ")
+              ),
+
+              aiResult.synonyms&&aiResult.synonyms.length>0&&h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},
+                h("strong",{style:{color:T.text}},"Sin\u00F4nimos: "),aiResult.synonyms.join(", ")
+              ),
+
+              aiResult.definitions&&aiResult.definitions.length>0&&h("div",{style:{marginBottom:10}},
+                h("div",{style:{fontSize:11,fontWeight:700,color:T.textMuted,marginBottom:4}},"Defini\u00E7\u00F5es:"),
+                aiResult.definitions.map(function(df,i){
+                  return h("div",{key:i,style:{fontSize:12,color:T.exText,marginBottom:3,paddingLeft:8,borderLeft:"2px solid "+T.border}},df);
+                })
+              ),
+
+              aiResult.examples&&aiResult.examples.length>0&&h("div",{style:{marginBottom:12}},
+                h("div",{style:{fontSize:11,fontWeight:700,color:T.textMuted,marginBottom:5}},"Exemplos em contexto:"),
+                aiResult.examples.map(function(ex,i){
+                  return h("div",{key:i,style:{background:T.card,borderRadius:8,padding:"8px 10px",marginBottom:6}},
+                    h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8}},
+                      h("div",{style:{fontSize:12,color:T.text,fontWeight:600,lineHeight:1.45}},ex.text),
+                      h("button",{onClick:function(){speakInLang(ex.text,"ai_ex_"+i,aiResult.lang,false)},style:{padding:"2px 6px",borderRadius:6,border:"1px solid "+T.border,background:T.bg,color:T.accentLt,cursor:"pointer",fontSize:10,flexShrink:0}},"\u{1F50A}")
+                    ),
+                    ex.pt&&h("div",{style:{fontSize:11,color:T.textSec,marginTop:3}},"\u{1F1E7}\u{1F1F7} "+ex.pt)
+                  );
+                })
+              ),
+
+              // 1-click Save to Vocab
+              h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:8,paddingTop:8,borderTop:"1px solid "+T.border}},
+                aiSavedMsg
+                  ? h("div",{style:{fontSize:12,fontWeight:700,color:"#4ADE80"}},"\u2705 "+aiSavedMsg)
+                  : h("button",{onClick:function(){saveAiWordToVocab(aiResult)},style:{padding:"8px 14px",borderRadius:8,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:12,fontWeight:700}},"\u2795 Salvar no meu Vocabul\u00E1rio ("+(LANG_META[aiResult.lang]?LANG_META[aiResult.lang].label:"")+")"),
+                !geminiKey&&h("button",{onClick:function(){setAiShowKey(true)},style:{padding:"6px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:"#A78BFA",cursor:"pointer",fontSize:11,fontWeight:600}},"\u2728 Quer exemplos IA? Ativar Gemini")
+              )
+            )
+          )
+        )
+      ),
 
       showVoiceModal&&h("div",{onClick:function(){setShowVoiceModal(false)},style:{position:"fixed",inset:0,background:"rgba(0,0,0,0.65)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:100,padding:14}},
         h("div",{onClick:function(e){e.stopPropagation()},style:{background:T.card,border:"1px solid "+T.border,borderRadius:16,padding:20,maxWidth:560,width:"100%",maxHeight:"88vh",overflowY:"auto",color:T.text}},
