@@ -860,6 +860,16 @@ function App() {
   const [flashFlipped, setFlashFlipped] = useState(false);
   const [flashCatMode, setFlashCatMode] = useState(false);
   const [flashDeck, setFlashDeck] = useState([]);
+  const [quizTarget, setQuizTarget] = useState(10);
+  const [quizSource, setQuizSource] = useState("all");
+  const [quizMissed, setQuizMissed] = useState([]);
+  const [quizSummary, setQuizSummary] = useState(null);
+  const [flashSourceLabel, setFlashSourceLabel] = useState("");
+  const [flashStats, setFlashStats] = useState({known:0,review:0,learning:0,missed:[]});
+  const [flashSummary, setFlashSummary] = useState(null);
+  const [listenMissed, setListenMissed] = useState([]);
+  const [listenSavedMsg, setListenSavedMsg] = useState("");
+  const [activityRev, setActivityRev] = useState(0);
   const [srsData, setSrsData] = useState({});
   const [studyLog, setStudyLog] = useState([]);
   const [tense, setTense] = useState("Simple Present");
@@ -1674,13 +1684,67 @@ function App() {
     });
   };
 
+  // === Activity History & Study Log (Quiz + Flashcards + Escuta) ===
+  var activityKey = function(lg, prof) { return "linguas_" + (lg || lang) + "_activity_" + (prof || profile); };
+  var markStudiedToday = function() {
+    var today = new Date().toISOString().slice(0,10);
+    var log = studyLog.slice();
+    if(log.indexOf(today) < 0) {
+      log.push(today);
+      setStudyLog(log);
+      if(profile) try{localStorage.setItem("linguas_studylog_"+profile,JSON.stringify(log));}catch(e){}
+    }
+  };
+  var getActivityHistory = function(targetLang) {
+    if(!profile) return [];
+    try {
+      return JSON.parse(localStorage.getItem(activityKey(targetLang || lang, profile)) || "[]") || [];
+    } catch(e) { return []; }
+  };
+  var saveActivitySession = function(entry) {
+    if(!profile || !entry || !entry.total) return;
+    markStudiedToday();
+    try {
+      var k = activityKey(lang, profile);
+      var arr = JSON.parse(localStorage.getItem(k) || "[]") || [];
+      var now = new Date();
+      var item = Object.assign({
+        ts: now.getTime(),
+        date: now.toISOString().slice(0,10),
+        time: now.toLocaleTimeString("pt-BR",{hour:"2-digit",minute:"2-digit"}),
+        lang: lang
+      }, entry);
+      arr.unshift(item);
+      if(arr.length > 200) arr = arr.slice(0, 200);
+      localStorage.setItem(k, JSON.stringify(arr));
+      setActivityRev(function(r){ return r + 1; });
+      if(typeof syncToCloud === "function") setTimeout(function(){ syncToCloud(); }, 400);
+    } catch(e) {}
+  };
+
   // === Quiz Logic ===
+  var getQuizPool = function(src) {
+    var base = W.filter(function(w){ return w[1] && w[2]; });
+    var filtered = src==="review" ? base.filter(function(w){return getStatus(w[0])==="review";})
+      : src==="learned" ? base.filter(function(w){return getStatus(w[0])==="learned";})
+      : src==="unlearned" ? base.filter(function(w){return !getStatus(w[0]);})
+      : base;
+    return filtered.length >= 4 ? filtered : base;
+  };
+  var quizModeLabel = function(mode) {
+    var lm = LANG_META[lang];
+    if(mode==="pt2en") return "PT \u2192 " + lm.name;
+    if(mode==="en2pt") return lm.name + " \u2192 PT";
+    return "Lacuna (" + lm.name + ")";
+  };
   var startQuiz = function(mode) {
     setQuizMode(mode);
     setQuizScore({correct:0,total:0});
     setQuizAnswer(null);
     setQuizHistory([]);
-    generateQuestion(mode, W, []);
+    setQuizMissed([]);
+    setQuizSummary(null);
+    generateQuestion(mode, getQuizPool(quizSource), []);
   };
   var generateQuestion = function(mode, pool, history) {
     var available = pool.filter(function(w){ return w[1] && w[2] && history.indexOf(w[0]) < 0; });
@@ -1688,7 +1752,7 @@ function App() {
     if(available.length < 4) { setQuizQ(null); return; }
     var idx = Math.floor(Math.random()*available.length);
     var correct = available[idx];
-    var others = available.filter(function(w){return w[0]!==correct[0];});
+    var others = W.filter(function(w){return w[0]!==correct[0] && w[1] && w[2] && w[1].toLowerCase()!==correct[1].toLowerCase();});
     var shuffled = others.sort(function(){return Math.random()-0.5;}).slice(0,3);
     var options;
     if(mode === "pt2en") {
@@ -1698,12 +1762,11 @@ function App() {
       options = shuffled.map(function(w){return {text:w[2],id:w[0]};});
       options.push({text:correct[2],id:correct[0]});
     } else {
-      // fill-blank
       if(!correct[3]) { generateQuestion("pt2en", pool, history); return; }
       var sentence = correct[3];
-      var wordToBlank = correct[1].split(" ").length > 1 ? correct[1] : correct[1];
-      var blanked = sentence.replace(new RegExp(wordToBlank.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"gi"), "______");
-      if(blanked === sentence) blanked = sentence.split(" ").slice(0,3).join(" ") + " ______ " + sentence.split(" ").slice(4).join(" ");
+      var cleanW = String(correct[1]||"").replace(/^(to\s+|el\s+|la\s+|los\s+|las\s+|il\s+|lo\s+|l'|le\s+|les\s+)/i,"").trim();
+      var blanked = sentence.replace(new RegExp(cleanW.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"gi"), "______");
+      if(blanked === sentence) blanked = sentence.split(" ").slice(0,2).join(" ") + " ______ " + sentence.split(" ").slice(3).join(" ");
       options = shuffled.map(function(w){return {text:w[1],id:w[0]};});
       options.push({text:correct[1],id:correct[0]});
       correct = Object.assign([], correct);
@@ -1711,6 +1774,21 @@ function App() {
     }
     options.sort(function(){return Math.random()-0.5;});
     setQuizQ({word:correct, options:options, correctId:correct[0], mode:mode});
+    setQuizAnswer(null);
+  };
+  var finishQuizSession = function(scoreObj, missedArr, modeOverride) {
+    var sc = scoreObj || quizScore;
+    var ms = missedArr || quizMissed;
+    var md = modeOverride || quizMode;
+    if(sc.total > 0) {
+      var pct = Math.round(sc.correct / sc.total * 100);
+      var summary = { type:"quiz", mode:quizModeLabel(md), total:sc.total, correct:sc.correct, pct:pct, missed:ms.slice(0,30) };
+      saveActivitySession(summary);
+      setQuizSummary(summary);
+    } else {
+      setQuizMode(null);
+    }
+    setQuizQ(null);
     setQuizAnswer(null);
   };
   var answerQuiz = function(selectedId) {
@@ -1721,56 +1799,97 @@ function App() {
     setQuizScore(newScore);
     var newHistory = quizHistory.concat([quizQ.correctId]);
     setQuizHistory(newHistory);
-    // Save quiz score
+    if(!isCorrect) {
+      setQuizMissed(function(prev){ return prev.concat([{id:quizQ.correctId, w:quizQ.word[1], pt:quizQ.word[2]}]); });
+      if(getStatus(quizQ.correctId) !== "review") setStatus(quizQ.correctId, "review");
+    }
+    updateSrs(quizQ.correctId, isCorrect ? 3 : 1);
+    markStudiedToday();
     if(profile) try{
       var key = "linguas_"+lang+"_quiz_"+profile;
       var existing = JSON.parse(localStorage.getItem(key)||"[]");
-      existing.push({date:new Date().toISOString().slice(0,10),mode:quizQ.mode,correct:isCorrect});
+      existing.push({date:new Date().toISOString().slice(0,10),mode:quizQ.mode,correct:isCorrect,id:quizQ.correctId,w:quizQ.word[1]});
       if(existing.length > 500) existing = existing.slice(-500);
       localStorage.setItem(key, JSON.stringify(existing));
     }catch(e){}
   };
   var nextQuestion = function() {
-    generateQuestion(quizMode, W, quizHistory);
+    if(quizScore.total >= quizTarget) {
+      finishQuizSession(quizScore, quizMissed, quizMode);
+      return;
+    }
+    generateQuestion(quizMode, getQuizPool(quizSource), quizHistory);
   };
 
   // === Flashcard Logic ===
   var startFlashcards = function(source) {
-    var deck;
-    if(source === "review") deck = W.filter(function(w){return getStatus(w[0])==="review";});
-    else if(source === "due") deck = getDueWords();
-    else if(source === "new") deck = W.filter(function(w){return !getStatus(w[0]);});
-    else if(source === "noted") deck = W.filter(function(w){return notes[w[0]]||w[7];});
+    var deck, label = "Todas";
+    if(source === "review") { deck = W.filter(function(w){return getStatus(w[0])==="review";}); label = "Para Revis\u00E3o"; }
+    else if(source === "due") { deck = getDueWords(); label = "Vencidas Hoje"; }
+    else if(source === "new") { deck = W.filter(function(w){return !getStatus(w[0]);}); label = "Novas"; }
+    else if(source === "noted") { deck = W.filter(function(w){return notes[w[0]]||w[7];}); label = "Com Notas"; }
     else if(source && source.indexOf("cat:")===0){
       var catId = source.substring(4);
       deck = W.filter(function(w){return w[5]===catId;});
+      label = (catObj(catId)||{}).label || catId;
     }
-    else deck = W.slice();
+    else { deck = W.slice(); label = "Todas"; }
     deck = deck.sort(function(){return Math.random()-0.5;}).slice(0, 30);
     setFlashDeck(deck);
     setFlashIdx(0);
     setFlashFlipped(false);
+    setFlashSourceLabel(label);
+    setFlashStats({known:0,review:0,learning:0,missed:[]});
+    setFlashSummary(null);
+  };
+  var finishFlashSession = function(statsObj, labelOverride) {
+    var st = statsObj || flashStats;
+    var total = st.known + st.review + st.learning;
+    if(total > 0) {
+      var pct = Math.round(st.known / total * 100);
+      var summary = {
+        type: "flashcards",
+        mode: labelOverride || flashSourceLabel || "Flashcards",
+        total: total,
+        correct: st.known,
+        review: st.review,
+        learning: st.learning,
+        pct: pct,
+        missed: st.missed.slice(0, 30)
+      };
+      saveActivitySession(summary);
+      setFlashSummary(summary);
+    }
+    setFlashDeck([]);
+    setFlashIdx(0);
+    setFlashFlipped(false);
   };
   var flashAnswer = function(quality) {
+    var nextStats = {
+      known: flashStats.known + (quality === 5 ? 1 : 0),
+      review: flashStats.review + (quality === 3 ? 1 : 0),
+      learning: flashStats.learning + (quality === 1 ? 1 : 0),
+      missed: flashStats.missed.slice()
+    };
     if(flashDeck[flashIdx]) {
-      var wid = flashDeck[flashIdx][0];
+      var curCard = flashDeck[flashIdx];
+      var wid = curCard[0];
       updateSrs(wid, quality);
-      // Update word status based on answer
       if(quality === 5) {
-        // Já sabia: mark as learned
         if(getStatus(wid) !== "learned") setStatus(wid, "learned");
       } else if(quality === 3) {
-        // Para revisão: mark as review
         if(getStatus(wid) !== "review") setStatus(wid, "review");
+        nextStats.missed.push({id:wid, w:curCard[1], pt:curCard[2], tag:"Revis\u00E3o"});
+      } else {
+        nextStats.missed.push({id:wid, w:curCard[1], pt:curCard[2], tag:"Aprendendo"});
       }
-      // quality === 1 (aprendendo): keep current status or leave as new
     }
+    setFlashStats(nextStats);
     if(flashIdx < flashDeck.length - 1) {
       setFlashIdx(flashIdx + 1);
       setFlashFlipped(false);
     } else {
-      setFlashDeck([]);
-      setFlashIdx(0);
+      finishFlashSession(nextStats, flashSourceLabel);
     }
   };
 
@@ -1836,7 +1955,7 @@ function App() {
   var langNotes = Object.keys(notes).length;
   var learnedCount = W.filter(function(w){return getStatus(w[0])==="learned";}).length;
   var reviewCount = W.filter(function(w){return getStatus(w[0])==="review";}).length;
-  var changeLang = function(l) { setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setListenIdx(0); setListenReveal(0); setListenAns(null); };
+  var changeLang = function(l) { setLang(l); setCat("all"); setSearch(""); setPage(1); setTab("vocab"); setListenIdx(0); setListenReveal(0); setListenAns(null); setListenScore({ok:0,total:0}); setListenMissed([]); setQuizMode(null); setQuizQ(null); setQuizSummary(null); setFlashDeck([]); setFlashSummary(null); };
 
   var HOMO = hasHomo?LD[lang].homo:[];
   var PHRASES = hasPhrases?LD[lang].phrases:{};
@@ -1867,7 +1986,7 @@ function App() {
       h("div",{style:{maxWidth:1400,margin:"0 auto"}},
         h("div",{style:{display:"flex",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:6,marginBottom:6}},
           h("div",null,
-            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v35")),
+            h("div",{style:{fontWeight:800,fontSize:17,color:T.accentLt}},"\u{1F30D} Projeto L\u00EDnguas do Saulo ",h("span",{style:{fontSize:9,color:T.textMuted,fontWeight:400}},"v36")),
             h("div",{style:{fontSize:10,color:T.textMuted}},"\u{1F464} "+profileName+" \u00B7 "+totalNotes+" anota\u00E7\u00F5es")
           ),
           h("div",{style:{display:"flex",gap:6,alignItems:"center"}},
@@ -2261,6 +2380,7 @@ function App() {
         return h("div",{style:{maxWidth:680,margin:"0 auto"}},
           h("div",{style:{fontSize:18,fontWeight:800,color:T.accentLt,marginBottom:4,textAlign:"center"}},"\u{1F3A7} Escuta Ativa & Lacuna em Contexto"),
           h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14,textAlign:"center"}},"Treine o ouvido antes de ler (Input) ou complete a frase real no contexto (Cloze)"),
+          listenSavedMsg && h("div",{style:{textAlign:"center",fontSize:12,fontWeight:700,color:"#4ADE80",marginBottom:10}},listenSavedMsg),
 
           h("div",{style:{display:"flex",gap:6,justifyContent:"center",flexWrap:"wrap",marginBottom:10}},
             [["audio","\u{1F3A7} Escuta Ativa (Ouvir Primeiro)"],["cloze","\u{1F9E9} Frase com Lacuna (Cloze)"]].map(function(m){
@@ -2279,7 +2399,16 @@ function App() {
           h("div",{style:{background:T.card,borderRadius:16,padding:22,border:"1px solid "+T.border,textAlign:"center"}},
             h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,fontSize:11,color:T.textMuted}},
               h("span",{style:{padding:"3px 10px",borderRadius:99,background:(catInfo.color||T.accent)+"22",color:catInfo.color||T.accentLt,fontWeight:600}},catInfo.label||cw[5]),
-              h("span",null,"Item "+(safeIdx+1)+" / "+pool.length+(listenScore.total>0?" \u00B7 \u2705 "+listenScore.ok+"/"+listenScore.total:""))
+              h("div",{style:{display:"flex",alignItems:"center",gap:6}},
+                h("span",null,"Item "+(safeIdx+1)+" / "+pool.length+(listenScore.total>0?" \u00B7 \u2705 "+listenScore.ok+"/"+listenScore.total:"")),
+                listenScore.total>0 && h("button",{onClick:function(){
+                  saveActivitySession({type:"listen",mode:listenMode==="audio"?"Escuta Ativa":"Cloze",total:listenScore.total,correct:listenScore.ok,pct:Math.round(listenScore.ok/listenScore.total*100),missed:listenMissed.slice(0,25)});
+                  setListenScore({ok:0,total:0});
+                  setListenMissed([]);
+                  setListenSavedMsg("\u2705 Sess\u00E3o salva em Progresso!");
+                  setTimeout(function(){setListenSavedMsg("");},3000);
+                },style:{padding:"3px 8px",borderRadius:6,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:10,fontWeight:700}},"\u{1F4BE} Salvar")
+              )
             ),
 
             h("div",{style:{display:"flex",gap:8,justifyContent:"center",marginBottom:16,flexWrap:"wrap"}},
@@ -2308,7 +2437,7 @@ function App() {
               ),
               listenReveal>=1 && h("div",{style:{display:"flex",gap:8,justifyContent:"center",flexWrap:"wrap"}},
                 h("button",{onClick:function(){setListenScore(function(s){return {ok:s.ok+1,total:s.total+1};});markAndNext("learned",4);},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#16A34A",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u2705 Entendi bem (Aprendida)"),
-                h("button",{onClick:function(){setListenScore(function(s){return {ok:s.ok,total:s.total+1};});markAndNext("review",1);},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#D97706",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F504} Preciso Revisar"),
+                h("button",{onClick:function(){setListenScore(function(s){return {ok:s.ok,total:s.total+1};});setListenMissed(function(m){return m.concat([{id:cw[0],w:cw[1],pt:cw[2]}]);});markAndNext("review",1);},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#D97706",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"\u{1F504} Preciso Revisar"),
                 h("button",{onClick:goNext,style:{padding:"10px 16px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.textSec,cursor:"pointer",fontSize:13}},"Pular \u2192")
               )
             ) : h("div",null,
@@ -2330,6 +2459,7 @@ function App() {
                     setListenAns(ch[0]);
                     var right = ch[0]===cw[0];
                     setListenScore(function(s){return {ok:s.ok+(right?1:0),total:s.total+1};});
+                    if(!right) setListenMissed(function(m){return m.concat([{id:cw[0],w:cw[1],pt:cw[2]}]);});
                     if(typeof updateSrs==="function") updateSrs(cw[0], right?3:1);
                   },style:{padding:"12px 10px",borderRadius:10,border:"2px solid "+bd,background:bg,color:col,cursor:listenAns===null?"pointer":"default",fontSize:14,fontWeight:700,transition:"all .15s"}},ch[1]);
                 })
@@ -2763,193 +2893,319 @@ function App() {
       ),
 
 
-            tab==="flashcards"&&h("div",{style:{maxWidth:600,margin:"0 auto"}},
-        flashDeck.length === 0 ? h("div",{style:{textAlign:"center",padding:30}},
-          h("div",{style:{fontSize:50,marginBottom:16}},"\u{1F0CF}"),
-          h("div",{style:{fontSize:18,fontWeight:700,marginBottom:16,color:T.accentLt}},"Modo Flashcard"),
-          h("div",{style:{fontSize:13,color:T.textSec,marginBottom:20}},flashCatMode?"Escolha uma categoria:":"Escolha um grupo de palavras para estudar:"),
-          flashCatMode ? h("div",{style:{display:"flex",flexDirection:"column",gap:8,alignItems:"center"}},
-            h("button",{onClick:function(){setFlashCatMode(false);},style:{padding:"8px 20px",borderRadius:10,border:"1px solid "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:12,fontWeight:600,marginBottom:4}},String.fromCodePoint(0x2190)+" Voltar"),
-            h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,justifyContent:"center",maxWidth:500}},
-              CATS.filter(function(c){return c.id!=="all";}).map(function(c){
-                var count=W.filter(function(w){return w[5]===c.id;}).length;
-                if(count===0)return null;
-                return h("button",{key:c.id,onClick:function(){startFlashcards("cat:"+c.id);setFlashCatMode(false);},style:{
-                  padding:"10px 16px",borderRadius:12,border:"none",cursor:"pointer",fontSize:13,fontWeight:600,
-                  background:c.color||T.accent,color:"#fff",minWidth:120,
-                  opacity:count<3?0.6:1,
-                  display:"flex",flexDirection:"column",alignItems:"center",gap:2
-                }},
-                  h("span",null,c.label),
-                  h("span",{style:{fontSize:11,opacity:0.85}},count+" palavras")
-                );
-              })
-            )
-          ) : h("div",{style:{display:"flex",flexDirection:"column",gap:10,alignItems:"center"}},
-            h("button",{onClick:function(){startFlashcards("all")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:260}},"\u{1F4DA} Todas ("+W.length+")"),
-            reviewCount > 0 && h("button",{onClick:function(){startFlashcards("review")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:260}},"\u{1F504} Para Revisão ("+reviewCount+")"),
-            getDueWords().length > 0 && h("button",{onClick:function(){startFlashcards("due")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:260}},"\u{23F0} Vencidas Hoje ("+getDueWords().length+")"),
-            (W.length-learnedCount-reviewCount) > 0 && h("button",{onClick:function(){startFlashcards("new")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:260}},"\u{1F195} Novas ("+(W.length-learnedCount-reviewCount)+")"),
-            notedWords.length > 0 && h("button",{onClick:function(){startFlashcards("noted")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#EC4899",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:260}},"\u{1F4DD} Com Notas ("+notedWords.length+")"),
-            h("div",{style:{width:260,height:1,background:T.border,margin:"6px 0"}}),
-            h("button",{onClick:function(){setFlashCatMode(true);},style:{padding:"12px 30px",borderRadius:12,border:"2px dashed "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:14,fontWeight:600,width:260}},String.fromCodePoint(0x1F3F7)+String.fromCodePoint(0xFE0F)+" Por Categoria")
-          )
-        ) : h("div",null,
-          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}},
-            h("span",{style:{fontSize:12,color:T.textSec}},(flashIdx+1)+"/"+flashDeck.length),
-            h("div",{style:{flex:1,margin:"0 12px",height:6,borderRadius:3,background:T.border}},
-              h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
-            ),
-            h("button",{onClick:function(){setFlashDeck([])},style:{padding:"4px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10}},"Sair")
-          ),
-          h("div",{onClick:function(){setFlashFlipped(!flashFlipped)},style:{background:T.flashBg,border:"2px solid "+(flashFlipped?T.accentLt:T.flashBorder),borderRadius:16,padding:30,minHeight:220,display:"flex",flexDirection:"column",justifyContent:"center",alignItems:"center",cursor:"pointer",transition:"all .3s",boxShadow:"0 4px 20px rgba(0,0,0,0.15)"}},
-            !flashFlipped ? h("div",{style:{textAlign:"center"}},
-              h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:8}},"Toque para virar"),
-              h("div",{style:{fontSize:28,fontWeight:700,color:T.accentLt,marginBottom:8}},flashDeck[flashIdx][1]),
-              h("div",{style:{fontSize:10,color:T.textMuted,fontStyle:"italic"}},(catObj(flashDeck[flashIdx][5])||{}).label||"")
-            ) : h("div",{style:{textAlign:"center"}},
-              h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:8}},flashDeck[flashIdx][1]),
-              h("div",{style:{fontSize:22,fontWeight:700,color:T.text,marginBottom:10}},flashDeck[flashIdx][2]),
-              flashDeck[flashIdx][3] && h("div",{style:{fontSize:12,color:T.exText,marginTop:8,lineHeight:1.5,maxWidth:400}},flashDeck[flashIdx][3]),
-              flashDeck[flashIdx][4] && h("div",{style:{fontSize:11,color:T.exPt,marginTop:4}},"\u{1F1E7}\u{1F1F7} "+flashDeck[flashIdx][4])
-            )
-          ),
-          flashFlipped && h("div",{style:{display:"flex",justifyContent:"center",gap:8,marginTop:16,flexWrap:"wrap"}},
-            h("button",{onClick:function(){flashAnswer(1)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#EF4444",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-              h("span",null,String.fromCodePoint(0x1F4D6)+" Aprendendo"),
-              h("span",{style:{fontSize:10,opacity:0.8}},"(revisar amanha)")
-            ),
-            h("button",{onClick:function(){flashAnswer(3)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-              h("span",null,String.fromCodePoint(0x1F504)+" Para Revisao"),
-              h("span",{style:{fontSize:10,opacity:0.8}},"(3-14+ dias)")
-            ),
-            h("button",{onClick:function(){flashAnswer(5)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
-              h("span",null,String.fromCodePoint(0x2705)+" Ja sabia"),
-              h("span",{style:{fontSize:10,opacity:0.8}},"(7-21+ dias)")
-            )
-          )
-        )
-      ),
-
-      tab==="quiz"&&h("div",{style:{maxWidth:600,margin:"0 auto"}},
-        !quizMode ? h("div",{style:{textAlign:"center",padding:30}},
-          h("div",{style:{fontSize:50,marginBottom:16}},"\u{1F3AF}"),
-          h("div",{style:{fontSize:18,fontWeight:700,marginBottom:16,color:T.accentLt}},"Quiz Interativo"),
-          h("div",{style:{fontSize:13,color:T.textSec,marginBottom:20}},"Escolha o modo:"),
-          h("div",{style:{display:"flex",flexDirection:"column",gap:10,alignItems:"center"}},
-            h("button",{onClick:function(){startQuiz("pt2en")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:280}},"\u{1F1E7}\u{1F1F7} → \u{1F1EC}\u{1F1E7} Português → Inglês"),
-            h("button",{onClick:function(){startQuiz("en2pt")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:280}},"\u{1F1EC}\u{1F1E7} → \u{1F1E7}\u{1F1F7} Inglês → Português"),
-            h("button",{onClick:function(){startQuiz("fillblank")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:280}},"✍️ Preencher Lacuna")
-          )
-        ) : h("div",null,
-          h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:16}},
-            h("span",{style:{fontSize:13,fontWeight:600,color:T.accentLt}},quizMode==="pt2en"?"PT → EN":quizMode==="en2pt"?"EN → PT":"Lacuna"),
-            h("span",{style:{fontSize:13,color:T.text}},"✅ "+quizScore.correct+" / "+quizScore.total),
-            h("button",{onClick:function(){setQuizMode(null);setQuizQ(null);},style:{padding:"4px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10}},"Sair")
-          ),
-          quizQ ? h("div",null,
-            h("div",{style:{background:T.flashBg,borderRadius:12,padding:20,marginBottom:16,border:"1px solid "+T.flashBorder,textAlign:"center"}},
-              quizQ.mode==="pt2en" && h("div",null,
-                h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Qual a tradução em inglês?"),
-                h("div",{style:{fontSize:24,fontWeight:700,color:T.text}},quizQ.word[2])
+      tab==="flashcards"&&(function(){
+        var fcHistory = getActivityHistory().filter(function(a){return a.type==="flashcards";}).slice(0,5);
+        return h("div",{style:{maxWidth:620,margin:"0 auto"}},
+          flashSummary ? h("div",{style:{background:T.card,borderRadius:16,padding:26,border:"1px solid "+T.border,textAlign:"center"}},
+            h("div",{style:{fontSize:42,marginBottom:8}},"\u{1F3C6}"),
+            h("div",{style:{fontSize:20,fontWeight:800,color:T.accentLt,marginBottom:4}},"Flashcards Conclu\u00EDdos!"),
+            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:16}},flashSummary.mode+" \u00B7 Salvo automaticamente em Progresso"),
+            h("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:8,marginBottom:16}},
+              h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #22C55E44"}},
+                h("div",{style:{fontSize:24,fontWeight:800,color:"#22C55E"}},flashSummary.correct),
+                h("div",{style:{fontSize:11,color:T.textSec}},"\u2705 J\u00E1 sabia")
               ),
-              quizQ.mode==="en2pt" && h("div",null,
-                h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Qual a tradução em português?"),
-                h("div",{style:{fontSize:24,fontWeight:700,color:T.accentLt}},quizQ.word[1])
+              h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #F59E0B44"}},
+                h("div",{style:{fontSize:24,fontWeight:800,color:"#F59E0B"}},flashSummary.review||0),
+                h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F504} Revis\u00E3o")
               ),
-              quizQ.mode==="fillblank" && h("div",null,
-                h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Complete a frase:"),
-                h("div",{style:{fontSize:16,color:T.text,lineHeight:1.6}},quizQ.word[8]||quizQ.word[3])
+              h("div",{style:{background:T.bg,borderRadius:10,padding:12,border:"1px solid #EF444444"}},
+                h("div",{style:{fontSize:24,fontWeight:800,color:"#EF4444"}},flashSummary.learning||0),
+                h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F4D6} Aprendendo")
               )
             ),
-            h("div",{style:{display:"flex",flexDirection:"column",gap:8}},
-              quizQ.options.map(function(opt,i) {
-                var isSelected = quizAnswer && quizAnswer.selected === opt.id;
-                var isCorrect = opt.id === quizQ.correctId;
-                var bg = T.card;
-                var border = T.border;
-                if(quizAnswer) {
-                  if(isCorrect) { bg = T.quizCorrect+"20"; border = T.quizCorrect; }
-                  else if(isSelected && !isCorrect) { bg = T.quizWrong+"20"; border = T.quizWrong; }
-                }
-                return h("button",{key:i,onClick:function(){answerQuiz(opt.id)},style:{padding:"12px 16px",borderRadius:10,border:"2px solid "+border,background:bg,color:T.text,cursor:quizAnswer?"default":"pointer",fontSize:14,textAlign:"left",transition:"all .2s"}},
-                  (quizAnswer && isCorrect ? "✅ " : quizAnswer && isSelected && !isCorrect ? "❌ " : "") + opt.text
+            h("div",{style:{fontSize:14,fontWeight:700,color:T.text,marginBottom:12}},"Dom\u00EDnio da rodada: "+flashSummary.pct+"% ("+flashSummary.correct+"/"+flashSummary.total+")"),
+            flashSummary.missed && flashSummary.missed.length > 0 && h("div",{style:{textAlign:"left",background:T.bg,borderRadius:10,padding:12,marginBottom:16,border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:12,fontWeight:700,color:"#F59E0B",marginBottom:8}},"\u{1F504} Palavras para refor\u00E7ar ("+flashSummary.missed.length+"):"),
+              flashSummary.missed.map(function(m,idx){
+                return h("div",{key:idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 0",borderBottom:idx<flashSummary.missed.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                  h("span",null,h("strong",{style:{color:T.text}},m.w)," \u2014 ",h("span",{style:{color:T.textSec}},m.pt)),
+                  h("button",{onClick:function(){speak(m.w,"fcm_"+m.id)},style:{padding:"2px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}")
                 );
               })
             ),
-            quizAnswer && h("div",{style:{textAlign:"center",marginTop:16}},
-              h("div",{style:{fontSize:14,fontWeight:600,color:quizAnswer.correct?T.quizCorrect:T.quizWrong,marginBottom:8}},quizAnswer.correct?"Correto!":"Incorreto!"),
-              !quizAnswer.correct && h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},"Resposta: "+(quizQ.mode==="en2pt"?quizQ.word[2]:quizQ.word[1])),
-              h("button",{onClick:nextQuestion,style:{padding:"10px 30px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600}},"Próxima →")
+            h("div",{style:{display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
+              h("button",{onClick:function(){setFlashSummary(null);},style:{padding:"10px 20px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"Novo Baralho"),
+              h("button",{onClick:function(){setFlashSummary(null);setTab("progress");},style:{padding:"10px 20px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:600}},"\u{1F4CA} Ver em Progresso")
             )
-          ) : h("div",{style:{textAlign:"center",padding:30}},
-            h("div",{style:{fontSize:40,marginBottom:16}},"\u{1F3C6}"),
-            h("div",{style:{fontSize:18,fontWeight:700,color:T.accentLt,marginBottom:8}},"Quiz Concluído!"),
-            h("div",{style:{fontSize:24,fontWeight:700,color:T.text}},quizScore.correct+"/"+quizScore.total),
-            h("div",{style:{fontSize:13,color:T.textSec,marginTop:4}},Math.round(quizScore.total>0?quizScore.correct/quizScore.total*100:0)+"% de acerto"),
-            h("div",{style:{display:"flex",justifyContent:"center",gap:10,marginTop:16}},
-              h("button",{onClick:function(){startQuiz(quizMode)},style:{padding:"10px 20px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600}},"Jogar Novamente"),
-              h("button",{onClick:function(){setQuizMode(null)},style:{padding:"10px 20px",borderRadius:10,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:13}},"Voltar")
+          ) : flashDeck.length === 0 ? h("div",{style:{textAlign:"center",padding:20}},
+            h("div",{style:{fontSize:44,marginBottom:10}},"\u{1F0CF}"),
+            h("div",{style:{fontSize:18,fontWeight:700,marginBottom:8,color:T.accentLt}},"Modo Flashcard ("+LANG_META[lang].name+")"),
+            h("div",{style:{fontSize:13,color:T.textSec,marginBottom:18}},flashCatMode?"Escolha uma categoria:":"Escolha um grupo de palavras para estudar:"),
+            flashCatMode ? h("div",{style:{display:"flex",flexDirection:"column",gap:8,alignItems:"center"}},
+              h("button",{onClick:function(){setFlashCatMode(false);},style:{padding:"8px 20px",borderRadius:10,border:"1px solid "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:12,fontWeight:600,marginBottom:4}},"\u2190 Voltar"),
+              h("div",{style:{display:"flex",flexWrap:"wrap",gap:8,justifyContent:"center",maxWidth:520}},
+                CATS.filter(function(c){return c.id!=="all";}).map(function(c){
+                  var count=W.filter(function(w){return w[5]===c.id;}).length;
+                  if(count===0)return null;
+                  return h("button",{key:c.id,onClick:function(){startFlashcards("cat:"+c.id);setFlashCatMode(false);},style:{padding:"10px 16px",borderRadius:12,border:"none",cursor:"pointer",fontSize:13,fontWeight:600,background:c.color||T.accent,color:"#fff",minWidth:120,opacity:count<3?0.6:1,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                    h("span",null,c.label),
+                    h("span",{style:{fontSize:11,opacity:0.85}},count+" palavras")
+                  );
+                })
+              )
+            ) : h("div",{style:{display:"flex",flexDirection:"column",gap:10,alignItems:"center"}},
+              h("button",{onClick:function(){startFlashcards("all")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F4DA} Todas ("+W.length+")"),
+              reviewCount > 0 && h("button",{onClick:function(){startFlashcards("review")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F504} Para Revis\u00E3o ("+reviewCount+")"),
+              getDueWords().length > 0 && h("button",{onClick:function(){startFlashcards("due")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u23F0 Vencidas Hoje ("+getDueWords().length+")"),
+              (W.length-learnedCount-reviewCount) > 0 && h("button",{onClick:function(){startFlashcards("new")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F195} Novas ("+(W.length-learnedCount-reviewCount)+")"),
+              notedWords.length > 0 && h("button",{onClick:function(){startFlashcards("noted")},style:{padding:"12px 30px",borderRadius:12,border:"none",background:"#EC4899",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F4DD} Com Notas ("+notedWords.length+")"),
+              h("div",{style:{width:270,height:1,background:T.border,margin:"4px 0"}}),
+              h("button",{onClick:function(){setFlashCatMode(true);},style:{padding:"12px 30px",borderRadius:12,border:"2px dashed "+T.border,background:"transparent",color:T.textSec,cursor:"pointer",fontSize:14,fontWeight:600,width:270}},"\u{1F3F7}\uFE0F Por Categoria")
+            ),
+            fcHistory.length > 0 && h("div",{style:{marginTop:22,textAlign:"left",background:T.card,borderRadius:12,padding:14,border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:12,fontWeight:700,color:T.accentLt,marginBottom:8}},"\u{1F4DC} \u00DAltimas sess\u00F5es de Flashcards ("+LANG_META[lang].name+")"),
+              fcHistory.map(function(s,idx){
+                return h("div",{key:s.ts||idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:idx<fcHistory.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                  h("span",{style:{color:T.text}},s.date.slice(5)+" "+(s.time||"")+" \u00B7 ",h("strong",null,s.mode)),
+                  h("span",{style:{fontWeight:700,color:s.pct>=70?"#4ADE80":"#F59E0B"}},"\u2705 "+s.correct+"/"+s.total+" ("+s.pct+"%)")
+                );
+              })
+            )
+          ) : h("div",null,
+            h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12,gap:8}},
+              h("span",{style:{fontSize:12,color:T.textSec}},(flashIdx+1)+"/"+flashDeck.length+" \u00B7 \u2705 "+flashStats.known),
+              h("div",{style:{flex:1,height:6,borderRadius:3,background:T.border}},
+                h("div",{style:{width:((flashIdx+1)/flashDeck.length*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
+              ),
+              h("button",{onClick:function(){finishFlashSession(flashStats, flashSourceLabel);},style:{padding:"5px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},(flashStats.known+flashStats.review+flashStats.learning)>0?"\u{1F4BE} Encerrar e Salvar":"Sair")
+            ),
+            h("div",{onClick:function(){setFlashFlipped(!flashFlipped)},style:{background:T.flashBg,border:"2px solid "+(flashFlipped?T.accentLt:T.flashBorder),borderRadius:16,padding:28,minHeight:230,display:"flex",flexDirection:"column",justifyContent:"center",alignItems:"center",cursor:"pointer",transition:"all .3s",boxShadow:"0 4px 20px rgba(0,0,0,0.15)"}},
+              !flashFlipped ? h("div",{style:{textAlign:"center"}},
+                h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:8}},"Toque no cart\u00E3o para virar"),
+                h("div",{style:{fontSize:28,fontWeight:700,color:T.accentLt,marginBottom:10}},flashDeck[flashIdx][1]),
+                h("div",{style:{display:"flex",gap:6,justifyContent:"center",marginBottom:8}},
+                  h("button",{onClick:function(e){e.stopPropagation();speak(flashDeck[flashIdx][1],"fc_"+flashDeck[flashIdx][0]);},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12,fontWeight:600}},"\u{1F50A} Ouvir"),
+                  h("button",{onClick:function(e){e.stopPropagation();speakSlow(flashDeck[flashIdx][1],"fcs_"+flashDeck[flashIdx][0]);},style:{padding:"5px 10px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:12}},"\u{1F422}")
+                ),
+                h("div",{style:{fontSize:10,color:T.textMuted,fontStyle:"italic"}},(catObj(flashDeck[flashIdx][5])||{}).label||"")
+              ) : h("div",{style:{textAlign:"center"}},
+                h("div",{style:{fontSize:12,color:T.accentLt,fontWeight:700,marginBottom:6}},flashDeck[flashIdx][1]),
+                h("div",{style:{fontSize:22,fontWeight:700,color:T.text,marginBottom:8}},flashDeck[flashIdx][2]),
+                flashDeck[flashIdx][3] && h("div",{style:{fontSize:13,color:T.exText,marginTop:6,lineHeight:1.5,maxWidth:440}},flashDeck[flashIdx][3]),
+                flashDeck[flashIdx][4] && h("div",{style:{fontSize:11,color:T.exPt,marginTop:4}},"\u{1F1E7}\u{1F1F7} "+flashDeck[flashIdx][4]),
+                flashDeck[flashIdx][6] && h("div",{style:{fontSize:11,color:"#F59E0B",marginTop:6,whiteSpace:"pre-line"}},flashDeck[flashIdx][6]),
+                flashDeck[flashIdx][3] && h("button",{onClick:function(e){e.stopPropagation();speak(flashDeck[flashIdx][3],"fcex_"+flashDeck[flashIdx][0]);},style:{marginTop:10,padding:"5px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A} Ouvir frase")
+              )
+            ),
+            flashFlipped && h("div",{style:{display:"flex",justifyContent:"center",gap:8,marginTop:16,flexWrap:"wrap"}},
+              h("button",{onClick:function(){flashAnswer(1)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#EF4444",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                h("span",null,"\u{1F4D6} Aprendendo"),
+                h("span",{style:{fontSize:10,opacity:0.85}},"(revisar amanh\u00E3)")
+              ),
+              h("button",{onClick:function(){flashAnswer(3)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#F59E0B",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                h("span",null,"\u{1F504} Para Revis\u00E3o"),
+                h("span",{style:{fontSize:10,opacity:0.85}},"(3-14+ dias)")
+              ),
+              h("button",{onClick:function(){flashAnswer(5)},style:{padding:"10px 18px",borderRadius:10,border:"none",background:"#22C55E",color:"#fff",cursor:"pointer",fontSize:13,fontWeight:600,display:"flex",flexDirection:"column",alignItems:"center",gap:2}},
+                h("span",null,"\u2705 J\u00E1 sabia"),
+                h("span",{style:{fontSize:10,opacity:0.85}},"(7-21+ dias)")
+              )
             )
           )
-        )
-      ),
+        );
+      })(),
+
+      tab==="quiz"&&(function(){
+        var lm = LANG_META[lang];
+        var qHistory = getActivityHistory().filter(function(a){return a.type==="quiz";}).slice(0,5);
+        return h("div",{style:{maxWidth:620,margin:"0 auto"}},
+          quizSummary ? h("div",{style:{background:T.card,borderRadius:16,padding:26,border:"1px solid "+T.border,textAlign:"center"}},
+            h("div",{style:{fontSize:42,marginBottom:8}},"\u{1F3C6}"),
+            h("div",{style:{fontSize:20,fontWeight:800,color:T.accentLt,marginBottom:4}},"Quiz Conclu\u00EDdo!"),
+            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:12}},quizSummary.mode+" \u00B7 Resultado salvo em Progresso"),
+            h("div",{style:{fontSize:32,fontWeight:800,color:quizSummary.pct>=70?"#4ADE80":"#F59E0B"}},quizSummary.correct+" / "+quizSummary.total),
+            h("div",{style:{fontSize:14,color:T.textSec,marginBottom:16}},quizSummary.pct+"% de acerto"),
+            quizSummary.missed && quizSummary.missed.length > 0 && h("div",{style:{textAlign:"left",background:T.bg,borderRadius:10,padding:12,marginBottom:16,border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:12,fontWeight:700,color:"#F87171",marginBottom:8}},"\u274C Erros marcados para revis\u00E3o ("+quizSummary.missed.length+"):"),
+              quizSummary.missed.map(function(m,idx){
+                return h("div",{key:idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 0",borderBottom:idx<quizSummary.missed.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                  h("span",null,h("strong",{style:{color:T.text}},m.w)," \u2014 ",h("span",{style:{color:T.textSec}},m.pt)),
+                  h("button",{onClick:function(){speak(m.w,"qm_"+m.id)},style:{padding:"2px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}")
+                );
+              })
+            ),
+            h("div",{style:{display:"flex",justifyContent:"center",gap:8,flexWrap:"wrap"}},
+              h("button",{onClick:function(){startQuiz(quizMode||"pt2en");},style:{padding:"10px 20px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},"Jogar Novamente"),
+              h("button",{onClick:function(){setQuizSummary(null);setQuizMode(null);setTab("progress");},style:{padding:"10px 20px",borderRadius:10,border:"1px solid "+T.border,background:T.bg,color:T.text,cursor:"pointer",fontSize:13,fontWeight:600}},"\u{1F4CA} Ver em Progresso"),
+              h("button",{onClick:function(){setQuizSummary(null);setQuizMode(null);},style:{padding:"10px 16px",borderRadius:10,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:13}},"Voltar")
+            )
+          ) : !quizMode ? h("div",{style:{textAlign:"center",padding:20}},
+            h("div",{style:{fontSize:44,marginBottom:10}},"\u{1F3AF}"),
+            h("div",{style:{fontSize:18,fontWeight:700,marginBottom:6,color:T.accentLt}},"Quiz Interativo ("+lm.flag+" "+lm.name+")"),
+            h("div",{style:{fontSize:12,color:T.textSec,marginBottom:14}},"Todo quiz conclu\u00EDdo \u00E9 salvo no seu hist\u00F3rico e atualiza suas revis\u00F5es"),
+            h("div",{style:{display:"flex",gap:6,justifyContent:"center",flexWrap:"wrap",marginBottom:10}},
+              h("span",{style:{fontSize:11,color:T.textMuted,alignSelf:"center"}},"Perguntas:"),
+              [10,15,20].map(function(n){
+                var on = quizTarget===n;
+                return h("button",{key:n,onClick:function(){setQuizTarget(n)},style:{padding:"5px 12px",borderRadius:8,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.card,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:12,fontWeight:on?700:400}},n);
+              })
+            ),
+            h("div",{style:{display:"flex",gap:5,justifyContent:"center",flexWrap:"wrap",marginBottom:18}},
+              [["all","Todas"],["review","Em Revis\u00E3o"],["unlearned","N\u00E3o Aprendidas"],["learned","Aprendidas"]].map(function(s){
+                var on = quizSource===s[0];
+                return h("button",{key:s[0],onClick:function(){setQuizSource(s[0])},style:{padding:"5px 10px",borderRadius:8,border:"1px solid "+(on?T.accent:T.border),background:on?T.accent+"22":T.bg,color:on?T.accentLt:T.textMuted,cursor:"pointer",fontSize:11,fontWeight:on?700:400}},s[1]);
+              })
+            ),
+            h("div",{style:{display:"flex",flexDirection:"column",gap:10,alignItems:"center"}},
+              h("button",{onClick:function(){startQuiz("pt2en")},style:{padding:"12px 26px",borderRadius:12,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:290}},"\u{1F1E7}\u{1F1F7} \u2192 "+lm.flag+" Portugu\u00EAs \u2192 "+lm.name),
+              h("button",{onClick:function(){startQuiz("en2pt")},style:{padding:"12px 26px",borderRadius:12,border:"none",background:"#8B5CF6",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:290}},lm.flag+" \u2192 \u{1F1E7}\u{1F1F7} "+lm.name+" \u2192 Portugu\u00EAs"),
+              h("button",{onClick:function(){startQuiz("fillblank")},style:{padding:"12px 26px",borderRadius:12,border:"none",background:"#10B981",color:"#fff",cursor:"pointer",fontSize:14,fontWeight:600,width:290}},"\u270D\uFE0F Preencher Lacuna")
+            ),
+            qHistory.length > 0 && h("div",{style:{marginTop:22,textAlign:"left",background:T.card,borderRadius:12,padding:14,border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:12,fontWeight:700,color:T.accentLt,marginBottom:8}},"\u{1F4DC} \u00DAltimos Quizzes salvos ("+lm.name+")"),
+              qHistory.map(function(s,idx){
+                return h("div",{key:s.ts||idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:idx<qHistory.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                  h("span",{style:{color:T.text}},s.date.slice(5)+" "+(s.time||"")+" \u00B7 ",h("strong",null,s.mode)),
+                  h("span",{style:{fontWeight:700,color:s.pct>=70?"#4ADE80":"#F59E0B"}},"\u2705 "+s.correct+"/"+s.total+" ("+s.pct+"%)")
+                );
+              })
+            )
+          ) : h("div",null,
+            h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,gap:8}},
+              h("span",{style:{fontSize:12,fontWeight:700,color:T.accentLt}},quizModeLabel(quizMode)),
+              h("span",{style:{fontSize:12,color:T.text}},"Pergunta "+Math.min(quizScore.total+(quizAnswer?0:1),quizTarget)+"/"+quizTarget+" \u00B7 \u2705 "+quizScore.correct),
+              h("button",{onClick:function(){finishQuizSession(quizScore, quizMissed, quizMode);},style:{padding:"5px 10px",borderRadius:6,border:"1px solid "+T.border,background:T.card,color:T.textSec,cursor:"pointer",fontSize:10,fontWeight:600}},quizScore.total>0?"\u{1F4BE} Encerrar e Salvar":"Sair")
+            ),
+            h("div",{style:{height:6,borderRadius:3,background:T.border,marginBottom:14}},
+              h("div",{style:{width:Math.min(100, (quizScore.total/quizTarget)*100)+"%",height:6,borderRadius:3,background:T.progressBar,transition:"width .3s"}})
+            ),
+            quizQ && h("div",null,
+              h("div",{style:{background:T.flashBg,borderRadius:12,padding:20,marginBottom:14,border:"1px solid "+T.flashBorder,textAlign:"center"}},
+                quizQ.mode==="pt2en" && h("div",null,
+                  h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Qual a tradu\u00E7\u00E3o em "+lm.name+"?"),
+                  h("div",{style:{fontSize:24,fontWeight:700,color:T.text}},quizQ.word[2])
+                ),
+                quizQ.mode==="en2pt" && h("div",null,
+                  h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Qual a tradu\u00E7\u00E3o em portugu\u00EAs?"),
+                  h("div",{style:{fontSize:24,fontWeight:700,color:T.accentLt,marginBottom:8}},quizQ.word[1]),
+                  h("button",{onClick:function(){speak(quizQ.word[1],"qq_"+quizQ.correctId)},style:{padding:"4px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12}},"\u{1F50A} Ouvir")
+                ),
+                quizQ.mode==="fillblank" && h("div",null,
+                  h("div",{style:{fontSize:11,color:T.textMuted,marginBottom:6}},"Complete a frase:"),
+                  h("div",{style:{fontSize:17,fontWeight:600,color:T.text,lineHeight:1.6,marginBottom:6}},quizAnswer ? quizQ.word[3] : (quizQ.word[8]||quizQ.word[3])),
+                  quizQ.word[4] && h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},"\u{1F1E7}\u{1F1F7} "+quizQ.word[4]),
+                  h("button",{onClick:function(){speak(quizQ.word[3],"qqf_"+quizQ.correctId)},style:{padding:"4px 12px",borderRadius:8,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12}},"\u{1F50A} Ouvir frase")
+                )
+              ),
+              h("div",{style:{display:"flex",flexDirection:"column",gap:8}},
+                quizQ.options.map(function(opt,i) {
+                  var isSelected = quizAnswer && quizAnswer.selected === opt.id;
+                  var isCorrect = opt.id === quizQ.correctId;
+                  var bg = T.card, border = T.border;
+                  if(quizAnswer) {
+                    if(isCorrect) { bg = T.quizCorrect+"20"; border = T.quizCorrect; }
+                    else if(isSelected && !isCorrect) { bg = T.quizWrong+"20"; border = T.quizWrong; }
+                  }
+                  return h("button",{key:i,onClick:function(){answerQuiz(opt.id)},style:{padding:"12px 16px",borderRadius:10,border:"2px solid "+border,background:bg,color:T.text,cursor:quizAnswer?"default":"pointer",fontSize:14,textAlign:"left",transition:"all .2s"}},
+                    (quizAnswer && isCorrect ? "\u2705 " : quizAnswer && isSelected && !isCorrect ? "\u274C " : "") + opt.text
+                  );
+                })
+              ),
+              quizAnswer && h("div",{style:{textAlign:"center",marginTop:14}},
+                h("div",{style:{fontSize:14,fontWeight:700,color:quizAnswer.correct?T.quizCorrect:T.quizWrong,marginBottom:6}},quizAnswer.correct?"Correto!":"Incorreto! (marcado para revis\u00E3o)"),
+                !quizAnswer.correct && h("div",{style:{fontSize:12,color:T.textSec,marginBottom:8}},"Resposta: "+quizQ.word[1]+" = "+quizQ.word[2]),
+                h("div",{style:{display:"flex",justifyContent:"center",gap:8}},
+                  h("button",{onClick:function(){speak(quizQ.word[3]||quizQ.word[1],"qans_"+quizQ.correctId)},style:{padding:"9px 14px",borderRadius:10,border:"1px solid "+T.border,background:T.card,color:T.accentLt,cursor:"pointer",fontSize:12}},"\u{1F50A} Ouvir"),
+                  h("button",{onClick:nextQuestion,style:{padding:"9px 26px",borderRadius:10,border:"none",background:T.accent,color:"#fff",cursor:"pointer",fontSize:13,fontWeight:700}},quizScore.total>=quizTarget?"Ver Resultado \u{1F3C6}":"Pr\u00F3xima \u2192")
+                )
+              )
+            )
+          )
+        );
+      })(),
 
       tab==="progress"&&(function(){
+        var _rev = activityRev;
         var allStats = getAllLangStats();
         var langSt = allStats[lang];
         var streak = getStreak();
         var quizHist = getQuizStats();
+        var sessions = getActivityHistory();
+        var totalSess = sessions.length;
+        var totalPracticed = sessions.reduce(function(acc,s){return acc+(s.total||0);},0);
+        var totalRight = sessions.reduce(function(acc,s){return acc+(s.correct||0);},0);
+        var avgPct = totalPracticed > 0 ? Math.round(totalRight / totalPracticed * 100) : 0;
+
+        // Aggregate most-missed words across saved sessions
+        var missMap = {};
+        sessions.slice(0,30).forEach(function(s){
+          (s.missed||[]).forEach(function(m){
+            var key = m.id || m.w;
+            if(!missMap[key]) missMap[key] = {id:m.id, w:m.w, pt:m.pt, count:0};
+            missMap[key].count += 1;
+          });
+        });
+        var topMissed = Object.values(missMap).sort(function(a,b){return b.count-a.count;}).slice(0,10);
+
         var last7 = [];
         for(var d=6;d>=0;d--) {
           var dt = new Date(Date.now()-d*86400000).toISOString().slice(0,10);
+          var daySess = sessions.filter(function(s){return s.date===dt;});
+          var sessTotal = daySess.reduce(function(a,s){return a+(s.total||0);},0);
+          var sessOk = daySess.reduce(function(a,s){return a+(s.correct||0);},0);
           var dayQuiz = quizHist.filter(function(q){return q.date===dt;});
-          last7.push({date:dt.slice(5), total:dayQuiz.length, correct:dayQuiz.filter(function(q){return q.correct;}).length, studied:studyLog.indexOf(dt)>=0});
+          var tot = Math.max(sessTotal, dayQuiz.length);
+          var cor = sessTotal >= dayQuiz.length ? sessOk : dayQuiz.filter(function(q){return q.correct;}).length;
+          last7.push({date:dt.slice(5), total:tot, correct:cor, studied:studyLog.indexOf(dt)>=0 || tot>0});
         }
         var maxBar = Math.max.apply(null, last7.map(function(d){return d.total;})) || 1;
-        return h("div",{style:{maxWidth:700,margin:"0 auto"}},
-          h("div",{style:{fontSize:18,fontWeight:700,color:T.accentLt,marginBottom:16,textAlign:"center"}},"\u{1F4CA} Progresso"),
-          // Stats cards
-          h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(140px,1fr))",gap:10,marginBottom:20}},
-            h("div",{style:{background:T.card,borderRadius:12,padding:16,textAlign:"center",border:"1px solid "+T.border}},
-              h("div",{style:{fontSize:28,fontWeight:800,color:T.quizCorrect}},langSt.learned),
-              h("div",{style:{fontSize:11,color:T.textSec}},"✅ Aprendidas")
+        var typeIcon = function(t){ return t==="quiz"?"\u{1F3AF} Quiz":t==="flashcards"?"\u{1F0CF} Flashcards":"\u{1F3A7} Escuta"; };
+
+        return h("div",{style:{maxWidth:740,margin:"0 auto"}},
+          h("div",{style:{fontSize:18,fontWeight:700,color:T.accentLt,marginBottom:16,textAlign:"center"}},"\u{1F4CA} Progresso & Hist\u00F3rico ("+LANG_META[lang].flag+" "+LANG_META[lang].name+")"),
+          h("div",{style:{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:10,marginBottom:12}},
+            h("div",{style:{background:T.card,borderRadius:12,padding:14,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:26,fontWeight:800,color:T.quizCorrect}},langSt.learned),
+              h("div",{style:{fontSize:11,color:T.textSec}},"\u2705 Aprendidas")
             ),
-            h("div",{style:{background:T.card,borderRadius:12,padding:16,textAlign:"center",border:"1px solid "+T.border}},
-              h("div",{style:{fontSize:28,fontWeight:800,color:"#F59E0B"}},langSt.review),
-              h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F504} Revisão")
+            h("div",{style:{background:T.card,borderRadius:12,padding:14,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:26,fontWeight:800,color:"#F59E0B"}},langSt.review),
+              h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F504} Revis\u00E3o")
             ),
-            h("div",{style:{background:T.card,borderRadius:12,padding:16,textAlign:"center",border:"1px solid "+T.border}},
-              h("div",{style:{fontSize:28,fontWeight:800,color:T.accentLt}},langSt.newW),
+            h("div",{style:{background:T.card,borderRadius:12,padding:14,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:26,fontWeight:800,color:T.accentLt}},langSt.newW),
               h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F195} Novas")
             ),
-            h("div",{style:{background:T.card,borderRadius:12,padding:16,textAlign:"center",border:"1px solid "+T.border}},
-              h("div",{style:{fontSize:28,fontWeight:800,color:T.streak}},streak),
+            h("div",{style:{background:T.card,borderRadius:12,padding:14,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:26,fontWeight:800,color:T.streak}},streak),
               h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F525} Dias seguidos")
             )
           ),
-          // Progress bar for current language
-          h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:20,border:"1px solid "+T.border}},
+          h("div",{style:{display:"grid",gridTemplateColumns:"repeat(3,1fr)",gap:10,marginBottom:18}},
+            h("div",{style:{background:T.card,borderRadius:12,padding:12,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:22,fontWeight:800,color:T.accentLt}},totalSess),
+              h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F4DC} Sess\u00F5es Salvas")
+            ),
+            h("div",{style:{background:T.card,borderRadius:12,padding:12,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:22,fontWeight:800,color:avgPct>=70?"#4ADE80":"#F59E0B"}},totalPracticed>0?(avgPct+"%"):"--"),
+              h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F3AF} Taxa de Acerto")
+            ),
+            h("div",{style:{background:T.card,borderRadius:12,padding:12,textAlign:"center",border:"1px solid "+T.border}},
+              h("div",{style:{fontSize:22,fontWeight:800,color:T.text}},totalPracticed),
+              h("div",{style:{fontSize:11,color:T.textSec}},"\u{1F4DD} Itens Praticados")
+            )
+          ),
+          h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:16,border:"1px solid "+T.border}},
             h("div",{style:{fontSize:13,fontWeight:600,color:T.text,marginBottom:10}},LANG_META[lang].flag+" "+LANG_META[lang].name+" - Progresso Geral"),
             h("div",{style:{height:24,borderRadius:12,background:T.border,overflow:"hidden",display:"flex"}},
-              langSt.learned > 0 && h("div",{style:{width:(langSt.learned/langSt.total*100)+"%",background:T.quizCorrect,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:"#fff",fontWeight:700,minWidth:langSt.learned>0?20:0}},langSt.learned),
-              langSt.review > 0 && h("div",{style:{width:(langSt.review/langSt.total*100)+"%",background:"#F59E0B",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:"#fff",fontWeight:700,minWidth:langSt.review>0?20:0}},langSt.review),
+              langSt.learned > 0 && h("div",{style:{width:(langSt.learned/langSt.total*100)+"%",background:T.quizCorrect,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:"#fff",fontWeight:700,minWidth:20}},langSt.learned),
+              langSt.review > 0 && h("div",{style:{width:(langSt.review/langSt.total*100)+"%",background:"#F59E0B",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:"#fff",fontWeight:700,minWidth:20}},langSt.review),
               langSt.newW > 0 && h("div",{style:{width:(langSt.newW/langSt.total*100)+"%",background:T.border,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,color:T.textMuted,fontWeight:700}},langSt.newW)
             ),
             h("div",{style:{display:"flex",justifyContent:"space-between",marginTop:6,fontSize:10,color:T.textSec}},
-              h("span",null,"✅ "+Math.round(langSt.learned/langSt.total*100)+"% aprendidas"),
+              h("span",null,"\u2705 "+Math.round(langSt.learned/langSt.total*100)+"% aprendidas"),
               h("span",null,langSt.total+" palavras total")
             )
           ),
-          // Quiz history chart (last 7 days)
-          h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:20,border:"1px solid "+T.border}},
-            h("div",{style:{fontSize:13,fontWeight:600,color:T.text,marginBottom:12}},"Atividade dos últimos 7 dias"),
-            h("div",{style:{display:"flex",gap:6,alignItems:"flex-end",height:100}},
+          h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:16,border:"1px solid "+T.border}},
+            h("div",{style:{fontSize:13,fontWeight:600,color:T.text,marginBottom:12}},"Atividade dos \u00FAltimos 7 dias (Quiz + Flashcards + Escuta)"),
+            h("div",{style:{display:"flex",gap:6,alignItems:"flex-end",height:105}},
               last7.map(function(d,i) {
                 return h("div",{key:i,style:{flex:1,display:"flex",flexDirection:"column",alignItems:"center"}},
                   h("div",{style:{fontSize:9,color:T.textMuted,marginBottom:3}},d.total>0?d.correct+"/"+d.total:""),
                   h("div",{style:{width:"100%",display:"flex",flexDirection:"column",justifyContent:"flex-end",height:70}},
-                    h("div",{style:{height:Math.max(4,d.total/maxBar*60),borderRadius:4,background:d.total>0?T.progressBar:T.border,transition:"height .3s"}})
+                    h("div",{style:{height:Math.max(4,d.total/maxBar*64),borderRadius:4,background:d.total>0?T.progressBar:T.border,transition:"height .3s"}})
                   ),
                   h("div",{style:{fontSize:9,color:T.textMuted,marginTop:3}},d.date),
                   d.studied && h("div",{style:{width:6,height:6,borderRadius:3,background:T.streak,marginTop:2}})
@@ -2957,9 +3213,30 @@ function App() {
               })
             )
           ),
-          // All languages overview
+          topMissed.length > 0 && h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:16,border:"1px solid "+T.border}},
+            h("div",{style:{fontSize:13,fontWeight:700,color:"#F59E0B",marginBottom:10}},"\u26A0\uFE0F Palavras para refor\u00E7ar (erros recentes)"),
+            topMissed.map(function(m,idx){
+              return h("div",{key:idx,style:{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:idx<topMissed.length-1?"1px solid "+T.border:"none",fontSize:12}},
+                h("span",null,h("strong",{style:{color:T.text}},m.w)," \u2014 ",h("span",{style:{color:T.textSec}},m.pt)," ",h("span",{style:{fontSize:10,color:"#F87171"}},"("+m.count+"x)")),
+                h("button",{onClick:function(){speak(m.w,"pm_"+idx)},style:{padding:"3px 8px",borderRadius:6,border:"1px solid "+T.border,background:T.bg,color:T.accentLt,cursor:"pointer",fontSize:11}},"\u{1F50A}")
+              );
+            })
+          ),
+          h("div",{style:{background:T.card,borderRadius:12,padding:16,marginBottom:16,border:"1px solid "+T.border}},
+            h("div",{style:{fontSize:13,fontWeight:700,color:T.accentLt,marginBottom:10}},"\u{1F4DC} Hist\u00F3rico de Quizzes, Flashcards e Escuta"),
+            sessions.length === 0 ? h("div",{style:{fontSize:12,color:T.textSec,textAlign:"center",padding:"14px 0"}},"Nenhuma sess\u00E3o conclu\u00EDda ainda em "+LANG_META[lang].name+". Ao finalizar (ou clicar em \u{1F4BE} Encerrar e Salvar) um Quiz, Flashcard ou Escuta, o resultado fica salvo aqui e na nuvem.") :
+            sessions.slice(0,20).map(function(s,idx){
+              return h("div",{key:s.ts||idx,style:{padding:"8px 0",borderBottom:idx<Math.min(sessions.length,20)-1?"1px solid "+T.border:"none"}},
+                h("div",{style:{display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:12,gap:8}},
+                  h("span",{style:{color:T.text}},h("strong",null,typeIcon(s.type))," \u00B7 "+s.mode+" ",h("span",{style:{color:T.textMuted,fontSize:11}},"("+s.date.slice(5)+" "+(s.time||"")+")")),
+                  h("span",{style:{fontWeight:700,color:s.pct>=70?"#4ADE80":"#F59E0B",whiteSpace:"nowrap"}},s.correct+"/"+s.total+" ("+s.pct+"%)")
+                ),
+                s.missed && s.missed.length > 0 && h("div",{style:{fontSize:11,color:T.textMuted,marginTop:3}},"Refor\u00E7ar: "+s.missed.slice(0,5).map(function(m){return m.w;}).join(", ")+(s.missed.length>5?"...":""))
+              );
+            })
+          ),
           h("div",{style:{background:T.card,borderRadius:12,padding:16,border:"1px solid "+T.border}},
-            h("div",{style:{fontSize:13,fontWeight:600,color:T.text,marginBottom:12}},"Visão geral - Todos os idiomas"),
+            h("div",{style:{fontSize:13,fontWeight:600,color:T.text,marginBottom:12}},"Vis\u00E3o geral - Todos os idiomas"),
             Object.entries(allStats).map(function(e) {
               var l=e[0], s=e[1];
               return h("div",{key:l,style:{marginBottom:10}},
